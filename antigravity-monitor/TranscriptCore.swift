@@ -1,0 +1,326 @@
+import Foundation
+import CryptoKit
+
+func digest(_ text: String) -> String {
+    let normalized = text.split(whereSeparator: { $0.isWhitespace }).joined()
+    return SHA256.hash(data: Data(normalized.utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
+struct TranscriptReply: Equatable {
+    let conversationID: String
+    let stepIndex: Int
+    let text: String
+}
+
+struct ActiveConversation: Equatable {
+    let conversationID: String
+    let title: String
+    let viewedAt: TimeInterval
+}
+
+/// 解析 annotations/<conv-id>.pbtxt 中的 title 与 last_user_view_time。
+func parseAnnotation(_ content: String, conversationID: String) -> ActiveConversation? {
+    var seconds: Double = 0
+    var nanos: Double = 0
+    if let secRegex = try? NSRegularExpression(pattern: #"last_user_view_time:\s*\{[^}]*seconds:\s*(\d+)"#),
+       let match = secRegex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)),
+       let r1 = Range(match.range(at: 1), in: content),
+       let sec = Double(content[r1]) {
+        seconds = sec
+    } else {
+        return nil
+    }
+    if let nanoRegex = try? NSRegularExpression(pattern: #"last_user_view_time:\s*\{[^}]*nanos:\s*(\d+)"#),
+       let match = nanoRegex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)),
+       let r1 = Range(match.range(at: 1), in: content),
+       let ns = Double(content[r1]) {
+        nanos = ns
+    }
+
+    var title = ""
+    if let titleRegex = try? NSRegularExpression(pattern: #"title:\s*"((?:\\.|[^"\\])*)""#),
+       let match = titleRegex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)),
+       let r1 = Range(match.range(at: 1), in: content) {
+        let escaped = String(content[r1])
+        if let unescaped = try? JSONSerialization.jsonObject(with: Data("\"\(escaped)\"".utf8)) as? String {
+            title = unescaped
+        } else {
+            title = escaped
+        }
+    }
+
+    return ActiveConversation(
+        conversationID: conversationID,
+        title: title.isEmpty ? String(conversationID.prefix(8)) : title,
+        viewedAt: seconds + nanos / 1_000_000_000.0
+    )
+}
+
+func resolveActiveConversation(annotationsDir: URL) -> ActiveConversation? {
+    let fm = FileManager.default
+    guard let files = try? fm.contentsOfDirectory(
+        at: annotationsDir,
+        includingPropertiesForKeys: nil,
+        options: [.skipsHiddenFiles]
+    ) else {
+        return nil
+    }
+
+    var best: ActiveConversation?
+    for file in files where file.pathExtension == "pbtxt" {
+        guard let content = try? String(contentsOf: file, encoding: .utf8) else { continue }
+        let convID = file.deletingPathExtension().lastPathComponent
+        guard let parsed = parseAnnotation(content, conversationID: convID) else { continue }
+        if best == nil || parsed.viewedAt > best!.viewedAt {
+            best = parsed
+        }
+    }
+    return best
+}
+
+/// 轻度清洗朗读文本：去掉常见 Markdown 装饰符，保留完整语义；不影响复制原文。
+func sanitizeForSpeech(_ text: String) -> String {
+    var result = text
+    let lines = result.components(separatedBy: .newlines).filter { line in
+        !line.trimmingCharacters(in: .whitespaces).hasPrefix("```")
+    }
+    result = lines.joined(separator: "\n")
+    if let regex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#) {
+        let range = NSRange(result.startIndex..., in: result)
+        result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "$1")
+    }
+    if let regex = try? NSRegularExpression(pattern: #"(?m)^\s{0,3}(#{1,6}\s+|[-*]\s+)"#) {
+        let range = NSRange(result.startIndex..., in: result)
+        result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+    }
+    for token in ["**", "__", "`"] {
+        result = result.replacingOccurrences(of: token, with: "")
+    }
+    return result.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func splitSegments(_ text: String, maxChars: Int = 220) -> [String] {
+    let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty else { return [] }
+    guard cleaned.count > maxChars else { return [cleaned] }
+
+    let delimiters = Set<Character>(["。", "！", "？", "；", ".", "!", "?", "\n"])
+    var result = [String]()
+    var current = ""
+
+    for ch in cleaned {
+        current.append(ch)
+        if current.count >= maxChars || (delimiters.contains(ch) && current.count >= maxChars / 2) {
+            let piece = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !piece.isEmpty { result.append(piece) }
+            current = ""
+        }
+    }
+    let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !tail.isEmpty { result.append(tail) }
+    return result
+}
+
+func isUserConversationFirstLine(_ line: String) -> Bool? {
+    guard let data = line.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return nil
+    }
+    let type = obj["type"] as? String ?? ""
+    let source = obj["source"] as? String ?? ""
+    return type == "USER_INPUT" && source == "USER_EXPLICIT"
+}
+
+func parseModelReply(line: String, conversationID: String) -> TranscriptReply? {
+    guard let data = line.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return nil
+    }
+    guard (obj["source"] as? String) == "MODEL",
+          (obj["type"] as? String) == "PLANNER_RESPONSE",
+          (obj["status"] as? String) == "DONE" else {
+        return nil
+    }
+    guard let rawContent = obj["content"] as? String else { return nil }
+    let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let stepIndex = obj["step_index"] as? Int ?? -1
+    return TranscriptReply(conversationID: conversationID, stepIndex: stepIndex, text: trimmed)
+}
+
+struct FileCursor {
+    var offset: UInt64 = 0
+    var remainder = Data()
+    var isUserConversation: Bool? = nil
+}
+
+final class TranscriptWatcher {
+    let brainDir: URL
+    let recentLimit: Int
+    var includeSubagents: Bool
+
+    private var cursors = [String: FileCursor]()
+    private var deliveredKeys = Set<String>()
+    private(set) var initialized = false
+
+    init(brainDir: URL, recentLimit: Int = 16, includeSubagents: Bool = false) {
+        self.brainDir = brainDir
+        self.recentLimit = max(1, recentLimit)
+        self.includeSubagents = includeSubagents
+    }
+
+    func transcriptURL(for conversationID: String) -> URL {
+        brainDir
+            .appendingPathComponent(conversationID, isDirectory: true)
+            .appendingPathComponent(".system_generated", isDirectory: true)
+            .appendingPathComponent("logs", isDirectory: true)
+            .appendingPathComponent("transcript_full.jsonl")
+    }
+
+    /// 读取指定对话的最后一条正式回复（用于重读/复制当前对话）。
+    func latestReplyForConversation(_ conversationID: String) -> TranscriptReply? {
+        let url = transcriptURL(for: conversationID)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let content = try? String(contentsOf: url, encoding: .utf8) else {
+            return nil
+        }
+        let lines = content.components(separatedBy: .newlines)
+        for line in lines.reversed() {
+            if let reply = parseModelReply(line: line, conversationID: conversationID) {
+                return reply
+            }
+        }
+        return nil
+    }
+
+    private func discoverTranscriptFiles(alwaysInclude activeID: String?) -> [(convID: String, url: URL, mtime: Date)] {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: brainDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var found = [(String, URL, Date)]()
+        for entry in entries {
+            let convID = entry.lastPathComponent
+            let logFile = transcriptURL(for: convID)
+            guard fm.fileExists(atPath: logFile.path),
+                  let attrs = try? fm.attributesOfItem(atPath: logFile.path),
+                  let mtime = attrs[.modificationDate] as? Date else {
+                continue
+            }
+            found.append((convID, logFile, mtime))
+        }
+
+        found.sort { $0.2 > $1.2 }
+        var selected = found.count > recentLimit ? Array(found.prefix(recentLimit)) : found
+        if let activeID, !selected.contains(where: { $0.0 == activeID }),
+           let match = found.first(where: { $0.0 == activeID }) {
+            selected.append(match)
+        }
+        return selected
+    }
+
+    private func readLines(from url: URL, cursor: inout FileCursor) -> [String] {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = attrs[.size] as? UInt64 else {
+            return []
+        }
+        if fileSize < cursor.offset {
+            cursor.offset = 0
+            cursor.remainder.removeAll(keepingCapacity: true)
+            cursor.isUserConversation = nil
+        }
+        guard fileSize > cursor.offset,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            return []
+        }
+        defer { try? handle.close() }
+
+        do {
+            try handle.seek(toOffset: cursor.offset)
+            let chunk = try handle.readToEnd() ?? Data()
+            cursor.offset += UInt64(chunk.count)
+            guard !chunk.isEmpty else { return [] }
+
+            var buffer = cursor.remainder
+            buffer.append(chunk)
+            cursor.remainder.removeAll(keepingCapacity: true)
+
+            var lines = [String]()
+            var start = buffer.startIndex
+            while let nl = buffer[start...].firstIndex(of: 0x0A) {
+                if let str = String(data: buffer[start..<nl], encoding: .utf8) {
+                    lines.append(str)
+                }
+                start = buffer.index(after: nl)
+            }
+            if start < buffer.endIndex {
+                cursor.remainder = Data(buffer[start...])
+            }
+            return lines
+        } catch {
+            return []
+        }
+    }
+
+    private func bootstrap(activeConversationID: String?) {
+        let files = discoverTranscriptFiles(alwaysInclude: activeConversationID)
+        for (convID, url, _) in files {
+            var cursor = FileCursor()
+            let lines = readLines(from: url, cursor: &cursor)
+            if let first = lines.first {
+                cursor.isUserConversation = isUserConversationFirstLine(first)
+            }
+            cursors[convID] = cursor
+
+            if includeSubagents || cursor.isUserConversation == true {
+                for line in lines {
+                    if let reply = parseModelReply(line: line, conversationID: convID) {
+                        deliveredKeys.insert("\(reply.conversationID):\(reply.stepIndex):\(digest(reply.text))")
+                    }
+                }
+            }
+        }
+        initialized = true
+    }
+
+    /// 扫描新增回复。所有活跃文件的游标都会同步推进，但只返回当前对话（activeConversationID）的新回复。
+    func poll(activeConversationID: String?) -> [TranscriptReply] {
+        if !initialized {
+            bootstrap(activeConversationID: activeConversationID)
+            return []
+        }
+
+        let files = discoverTranscriptFiles(alwaysInclude: activeConversationID)
+        var activeNewReplies = [TranscriptReply]()
+
+        for (convID, url, _) in files {
+            var cursor = cursors[convID] ?? FileCursor()
+            let lines = readLines(from: url, cursor: &cursor)
+            if cursor.isUserConversation == nil, let first = lines.first {
+                cursor.isUserConversation = isUserConversationFirstLine(first)
+            }
+            cursors[convID] = cursor
+
+            guard includeSubagents || cursor.isUserConversation == true else {
+                continue
+            }
+
+            for line in lines {
+                guard let reply = parseModelReply(line: line, conversationID: convID) else { continue }
+                let key = "\(reply.conversationID):\(reply.stepIndex):\(digest(reply.text))"
+                if deliveredKeys.insert(key).inserted {
+                    if activeConversationID == nil || convID == activeConversationID {
+                        activeNewReplies.append(reply)
+                    }
+                }
+            }
+        }
+
+        return activeNewReplies
+    }
+}

@@ -1,0 +1,94 @@
+import Foundation
+
+func assertEqual<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
+    if actual != expected {
+        fputs("FAIL [\(label)]: expected \(expected), got \(actual)\n", stderr)
+        exit(1)
+    }
+}
+
+func makeTempDir() -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("agy_monitor_test_\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+func transcriptURL(brain: URL, conv: String) -> URL {
+    let dir = brain
+        .appendingPathComponent(conv, isDirectory: true)
+        .appendingPathComponent(".system_generated/logs", isDirectory: true)
+    try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir.appendingPathComponent("transcript_full.jsonl")
+}
+
+func appendLine(_ line: String, to url: URL) {
+    let data = Data((line + "\n").utf8)
+    if FileManager.default.fileExists(atPath: url.path) {
+        let handle = try! FileHandle(forWritingTo: url)
+        handle.seekToEndOfFile()
+        handle.write(data)
+        try! handle.close()
+    } else {
+        try! data.write(to: url)
+    }
+}
+
+@main
+struct TranscriptTests {
+    static func main() {
+        let root = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let brain = root.appendingPathComponent("brain", isDirectory: true)
+        let annotations = root.appendingPathComponent("annotations", isDirectory: true)
+        try! FileManager.default.createDirectory(at: brain, withIntermediateDirectories: true)
+        try! FileManager.default.createDirectory(at: annotations, withIntermediateDirectories: true)
+
+        // 1. 准备两个主对话 + 一个子代理对话
+        let logA = transcriptURL(brain: brain, conv: "conv-a")
+        appendLine(#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"A问题"}"#, to: logA)
+        appendLine(#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"对话A最后一条"}"#, to: logA)
+
+        let logB = transcriptURL(brain: brain, conv: "conv-b")
+        appendLine(#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"B问题"}"#, to: logB)
+        appendLine(#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"对话B最后一条"}"#, to: logB)
+
+        // 2. annotations 决定当前打开的是 conv-a
+        try! #"title:"对话A"  last_user_view_time:{seconds:2000  nanos:500000000}"#
+            .write(to: annotations.appendingPathComponent("conv-a.pbtxt"), atomically: true, encoding: .utf8)
+        try! #"title:"对话B"  last_user_view_time:{seconds:1500  nanos:100000000}"#
+            .write(to: annotations.appendingPathComponent("conv-b.pbtxt"), atomically: true, encoding: .utf8)
+
+        let active1 = resolveActiveConversation(annotationsDir: annotations)
+        assertEqual(active1?.conversationID, "conv-a", "active conversation is conv-a")
+        assertEqual(active1?.title, "对话A", "active title is 对话A")
+
+        let watcher = TranscriptWatcher(brainDir: brain, recentLimit: 16, includeSubagents: false)
+        assertEqual(watcher.poll(activeConversationID: "conv-a"), [], "bootstrap skips old")
+
+        // 3. 后台对话 conv-b 产生新回复时，当前在 conv-a 不应朗读 conv-b
+        appendLine(#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"对话B的新后台回复"}"#, to: logB)
+        assertEqual(watcher.poll(activeConversationID: "conv-a"), [], "background conv-b reply ignored while viewing conv-a")
+
+        // 4. 当前对话 conv-a 产生新回复 -> 立即返回
+        appendLine(#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"对话A的新回复"}"#, to: logA)
+        let rA = watcher.poll(activeConversationID: "conv-a")
+        assertEqual(rA.count, 1, "active conv-a reply emitted")
+        assertEqual(rA.first?.text, "对话A的新回复", "active conv-a text matches")
+
+        // 5. 切到 conv-b 后，latestReplyForConversation 返回 conv-b 的最后一条，且不会误回放 conv-a
+        try! #"title:"对话B"  last_user_view_time:{seconds:3000  nanos:0}"#
+            .write(to: annotations.appendingPathComponent("conv-b.pbtxt"), atomically: true, encoding: .utf8)
+        let active2 = resolveActiveConversation(annotationsDir: annotations)
+        assertEqual(active2?.conversationID, "conv-b", "switched to conv-b")
+        assertEqual(watcher.latestReplyForConversation("conv-b")?.text, "对话B的新后台回复", "replay targets current conv-b")
+        assertEqual(watcher.latestReplyForConversation("conv-a")?.text, "对话A的新回复", "conv-a latest intact")
+
+        // 6. 朗读清洗与分段
+        let sanitized = sanitizeForSpeech("## 标题\n**重要**内容和`代码`与[链接文字](https://example.com)")
+        assertEqual(sanitized, "标题\n重要内容和代码与链接文字", "markdown sanitized")
+
+        print("ALL TRANSCRIPT TESTS PASSED")
+    }
+}
