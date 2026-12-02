@@ -58,6 +58,20 @@ func runTests() {
         assertEqual(tracker.observe("奇怪\n的\n是\n，\n他们\n是\n怎么\n做到", now: t0.addingTimeInterval(1.7), liveFollowEnabled: true), "他们是怎么做到", "timeout flush emits without waiting for pause")
     }
 
+    // 5. 电视直播/自动翻译微调：清理 >> 前缀，不因中段微调重读整句
+    assertEqual(normalizeCaption(">> 我觉得是安德鲁开枪了。"), "我觉得是安德鲁开枪了。", "strip >> marker")
+    let revisedDelta = extractCaptionDelta(
+        previous: "我觉得是安德鲁开枪了。或许。",
+        current: ">> 我以为是安德鲁开枪了。或许。\n好的。这是安德鲁吗"
+    )
+    assertEqual(revisedDelta, "好的。这是安德鲁吗", "anchor match avoids re-reading revised line 1")
+
+    let minorTweak = extractCaptionDelta(
+        previous: "我觉得是安德鲁开枪了。",
+        current: "我以为是安德鲁开枪了。"
+    )
+    assertEqual(minorTweak, "", "skip high-overlap minor translation tweak")
+
     print("ALL CAPTION TESTS PASSED")
 }
 

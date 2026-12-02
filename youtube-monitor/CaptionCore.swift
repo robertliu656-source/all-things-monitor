@@ -49,11 +49,34 @@ func joinCaptionSegments(_ segments: [String]) -> String {
 }
 
 func normalizeCaption(_ raw: String) -> String {
-    let lines = raw.components(separatedBy: .newlines)
+    let lines = raw.components(separatedBy: .newlines).map { line -> String in
+        var s = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 清理电视/直播字幕常见的说话人切换前缀（>> / >>>）和音符符号
+        while s.hasPrefix(">") || s.hasPrefix("♪") {
+            s.removeFirst()
+            s = s.trimmingCharacters(in: .whitespaces)
+        }
+        return s
+    }
     return joinCaptionSegments(lines)
 }
 
-/// 当字幕滚动更新时，提取相对于上一条已读字幕的新增部分，避免重复朗读前面已读内容。
+private func isOnlyPunctuationOrSymbols(_ text: String) -> Bool {
+    let meaningful = text.unicodeScalars.contains { scalar in
+        CharacterSet.alphanumerics.contains(scalar) || isCJKOrFullWidthPunctuation(scalar) && !(0x3000...0x303F).contains(scalar.value) && !(0xFF00...0xFFEF).contains(scalar.value)
+    }
+    return !meaningful
+}
+
+private func characterOverlapRatio(_ a: String, _ b: String) -> Double {
+    let setA = Set(a.filter { !$0.isWhitespace })
+    let setB = Set(b.filter { !$0.isWhitespace })
+    guard !setA.isEmpty, !setB.isEmpty else { return 0 }
+    let intersection = setA.intersection(setB).count
+    return Double(intersection) / Double(max(setA.count, setB.count))
+}
+
+/// 当字幕滚动或自动翻译微调更新时，提取相对于上一条已读字幕的新增部分，避免重复朗读前面已读内容。
 func extractCaptionDelta(previous: String, current: String) -> String {
     let prev = normalizeCaption(previous)
     let curr = normalizeCaption(current)
@@ -63,19 +86,53 @@ func extractCaptionDelta(previous: String, current: String) -> String {
     if curr.hasPrefix(prev) {
         return String(curr.dropFirst(prev.count)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
+    // 若当前字幕完全是上一条的子串（例如旧行刚滚出），不重复读
+    if prev.contains(curr) {
+        return ""
+    }
 
-    // 检查滚动字幕重叠：prev 的后缀 == curr 的前缀（至少 3 个字符）
     let prevChars = Array(prev)
     let currChars = Array(curr)
     let maxOverlap = min(prevChars.count, currChars.count)
+
+    // 1. 检查标准滚动重叠：prev 的后缀 == curr 的前缀（至少 3 个字符）
     if maxOverlap >= 3 {
         for len in stride(from: maxOverlap, through: 3, by: -1) {
             if Array(prevChars[(prevChars.count - len)...]) == Array(currChars[0..<len]) {
-                let tail = String(currChars[len...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                return tail
+                return String(currChars[len...]).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
     }
+
+    // 2. 检查 prev 尾部锚点是否出现在 curr 中间（适配两行滚动 + 自动翻译微调开头）
+    if prevChars.count >= 4 {
+        let anchorLen = min(prevChars.count, 8)
+        for len in stride(from: anchorLen, through: 4, by: -1) {
+            let suffix = String(prevChars[(prevChars.count - len)...])
+            if let range = curr.range(of: suffix, options: .backwards) {
+                return String(curr[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+    }
+
+    // 3. 检查共同前缀（适配自动翻译原地改写后半句，避免从头重读整句）
+    var commonPrefix = 0
+    while commonPrefix < maxOverlap && prevChars[commonPrefix] == currChars[commonPrefix] {
+        commonPrefix += 1
+    }
+    if commonPrefix >= 4 {
+        let tail = String(currChars[commonPrefix...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if tail.count <= 2 && currChars.count <= prevChars.count + 2 {
+            return ""
+        }
+        return tail
+    }
+
+    // 4. 若只是自动翻译对同一句做了同义微调且长度几乎没增加，跳过避免重复刷屏
+    if currChars.count <= prevChars.count + 3 && characterOverlapRatio(prev, curr) >= 0.72 {
+        return ""
+    }
+
     return curr
 }
 
@@ -85,8 +142,8 @@ struct CaptionEntry: Equatable {
 }
 
 struct CaptionTracker {
-    var settleSeconds: TimeInterval = 0.35
-    var maxStreamWaitSeconds: TimeInterval = 1.2
+    var settleSeconds: TimeInterval = 0.30
+    var maxStreamWaitSeconds: TimeInterval = 0.90
     var maxStreamChars: Int = 16
     var maxHistory: Int = 6
     var recentFallbackWindow: TimeInterval = 30.0
@@ -145,7 +202,10 @@ struct CaptionTracker {
         }
 
         let delta = extractCaptionDelta(previous: lastSpokenLive, current: cleaned)
-        guard !delta.isEmpty else {
+        guard !delta.isEmpty, !isOnlyPunctuationOrSymbols(delta) else {
+            if !delta.isEmpty {
+                lastSpokenLive = cleaned
+            }
             pendingDeltaStart = nil
             return nil
         }
@@ -174,15 +234,16 @@ struct CaptionTracker {
             }
         }
 
-        // 2. 逐词滚动兜底：超过最大等待时间（1.2s）或攒够字数（16 字），不等停顿直接先读当前段
-        if (waitedSinceFirst >= maxStreamWaitSeconds && delta.count >= 4) || delta.count >= maxStreamChars {
+        // 2. 逐词滚动兜底：超过最大等待时间（0.9s）或攒够字数（16 字），不等停顿直接先读当前段
+        if (waitedSinceFirst >= maxStreamWaitSeconds && delta.count >= 3) || delta.count >= maxStreamChars {
             lastSpokenLive = cleaned
             pendingDeltaStart = nil
             return delta
         }
 
-        // 3. 整句字幕或自然换气：文本稳定满 settleSeconds（0.35s）立刻读出
-        if quietFor >= settleSeconds {
+        // 3. 整句字幕或自然换气：常规片段稳定满 settleSeconds（0.30s）立刻读；极短 1-2 字碎片多等至 0.65s 避免刷屏打断
+        let neededQuiet = delta.count <= 2 ? max(settleSeconds, 0.65) : settleSeconds
+        if quietFor >= neededQuiet {
             lastSpokenLive = cleaned
             pendingDeltaStart = nil
             return delta

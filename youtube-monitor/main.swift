@@ -2,7 +2,7 @@ import Cocoa
 import ApplicationServices
 import Carbon
 
-let appVersion = "0.1.1"
+let appVersion = "0.1.2"
 let youtubePWABundleID = "com.google.Chrome.app.agimnkijcaahngcdmfeangaknmldooml"
 let chromeBundleID = "com.google.Chrome"
 
@@ -399,11 +399,19 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
     func enqueueLiveSpeech(_ text: String) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
-        // 保持极短队列（最多 2 段），既不掐断刚开口的上一句，也绝不落后视频太多
-        if liveQueue.count >= 2 {
-            liveQueue.removeFirst(liveQueue.count - 1)
+        // 仅保留 1 个待播槽位：短片段智能合并，长片段直接替换为最新字幕，彻底杜绝积压延迟
+        if let pending = liveQueue.last {
+            if pending.count <= 14 && (pending.count + cleaned.count) <= 28 {
+                let mergedDelta = extractCaptionDelta(previous: pending, current: cleaned)
+                if !mergedDelta.isEmpty {
+                    liveQueue[liveQueue.count - 1] = joinCaptionSegments([pending, mergedDelta])
+                }
+            } else {
+                liveQueue = [cleaned]
+            }
+        } else {
+            liveQueue.append(cleaned)
         }
-        liveQueue.append(cleaned)
         log("queued_live chars=\(cleaned.count) queue=\(liveQueue.count)")
         playNextLive(expectedGeneration: speechGeneration)
     }
