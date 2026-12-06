@@ -1,7 +1,7 @@
 import Cocoa
 import Carbon
 
-let appVersion = "0.1.2"
+let appVersion = "0.1.3"
 
 final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizerDelegate {
     let synth = NSSpeechSynthesizer()
@@ -57,6 +57,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
             recent_files=16
             max_chars=220
             include_subagents=false
+            speak_progress=true
             """
             try? (defaults + "\n").write(to: configURL, atomically: true, encoding: .utf8)
         }
@@ -76,11 +77,13 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
         let recentFiles = max(1, Int(settings["recent_files"] ?? "16") ?? 16)
         maxSegmentChars = max(80, Int(settings["max_chars"] ?? "220") ?? 220)
         let includeSubagents = (settings["include_subagents"] ?? "false").lowercased() == "true"
+        let speakProgress = (settings["speak_progress"] ?? "true").lowercased() != "false"
 
         watcher = TranscriptWatcher(
             brainDir: defaultBrainDir,
             recentLimit: recentFiles,
-            includeSubagents: includeSubagents
+            includeSubagents: includeSubagents,
+            includeProgress: speakProgress
         )
 
         let voiceQuery = (settings["voice"] ?? "system").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -269,10 +272,12 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
         let newReplies = watcher.poll(activeConversationID: activeID)
 
         guard let latest = newReplies.last else { return }
-        currentConversationReply = latest.text
+        if let latestFormal = newReplies.last(where: { !$0.isProgress }) {
+            currentConversationReply = latestFormal.text
+        }
 
         guard !muted else {
-            log("skipped_muted conv=\(latest.conversationID.prefix(8)) step=\(latest.stepIndex) chars=\(latest.text.count)")
+            log("skipped_muted conv=\(latest.conversationID.prefix(8)) step=\(latest.stepIndex) progress=\(latest.isProgress) chars=\(latest.text.count)")
             return
         }
 
@@ -287,7 +292,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
         queue.removeAll()
         synth.stopSpeaking()
         queue.append(contentsOf: segments)
-        log("queued_reply conv=\(latest.conversationID.prefix(8)) step=\(latest.stepIndex) chars=\(spoken.count) segments=\(segments.count)")
+        log("queued_reply conv=\(latest.conversationID.prefix(8)) step=\(latest.stepIndex) progress=\(latest.isProgress) chars=\(spoken.count) segments=\(segments.count)")
         DispatchQueue.main.async { self.playNext() }
     }
 

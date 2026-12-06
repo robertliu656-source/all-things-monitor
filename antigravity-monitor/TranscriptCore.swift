@@ -10,6 +10,14 @@ struct TranscriptReply: Equatable {
     let conversationID: String
     let stepIndex: Int
     let text: String
+    let isProgress: Bool
+
+    init(conversationID: String, stepIndex: Int, text: String, isProgress: Bool = false) {
+        self.conversationID = conversationID
+        self.stepIndex = stepIndex
+        self.text = text
+        self.isProgress = isProgress
+    }
 }
 
 struct ActiveConversation: Equatable {
@@ -131,7 +139,7 @@ func isUserConversationFirstLine(_ line: String) -> Bool? {
     return type == "USER_INPUT" && source == "USER_EXPLICIT"
 }
 
-func parseModelReply(line: String, conversationID: String) -> TranscriptReply? {
+func parseModelReply(line: String, conversationID: String, includeProgress: Bool = true) -> TranscriptReply? {
     guard let data = line.data(using: .utf8),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         return nil
@@ -141,11 +149,26 @@ func parseModelReply(line: String, conversationID: String) -> TranscriptReply? {
           (obj["status"] as? String) == "DONE" else {
         return nil
     }
-    guard let rawContent = obj["content"] as? String else { return nil }
-    let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return nil }
     let stepIndex = obj["step_index"] as? Int ?? -1
-    return TranscriptReply(conversationID: conversationID, stepIndex: stepIndex, text: trimmed)
+    if let rawContent = obj["content"] as? String {
+        let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return TranscriptReply(conversationID: conversationID, stepIndex: stepIndex, text: trimmed, isProgress: false)
+        }
+    }
+    if includeProgress, let toolCalls = obj["tool_calls"] as? [[String: Any]] {
+        for tc in toolCalls {
+            if (tc["name"] as? String) == "update_focus",
+               let args = tc["args"] as? [String: Any],
+               let focus = args["focus"] as? String {
+                let trimmedFocus = focus.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedFocus.isEmpty {
+                    return TranscriptReply(conversationID: conversationID, stepIndex: stepIndex, text: trimmedFocus, isProgress: true)
+                }
+            }
+        }
+    }
+    return nil
 }
 
 struct FileCursor {
@@ -158,15 +181,17 @@ final class TranscriptWatcher {
     let brainDir: URL
     let recentLimit: Int
     var includeSubagents: Bool
+    var includeProgress: Bool
 
     private var cursors = [String: FileCursor]()
     private var deliveredKeys = Set<String>()
     private(set) var initialized = false
 
-    init(brainDir: URL, recentLimit: Int = 16, includeSubagents: Bool = false) {
+    init(brainDir: URL, recentLimit: Int = 16, includeSubagents: Bool = false, includeProgress: Bool = true) {
         self.brainDir = brainDir
         self.recentLimit = max(1, recentLimit)
         self.includeSubagents = includeSubagents
+        self.includeProgress = includeProgress
     }
 
     func transcriptURL(for conversationID: String) -> URL {
@@ -177,7 +202,7 @@ final class TranscriptWatcher {
             .appendingPathComponent("transcript_full.jsonl")
     }
 
-    /// 读取指定对话的最后一条正式回复（用于重读/复制当前对话）。
+    /// 读取指定对话的最后一条正式回复（用于重读/复制当前对话，不包含短暂进展播报）。
     func latestReplyForConversation(_ conversationID: String) -> TranscriptReply? {
         let url = transcriptURL(for: conversationID)
         guard FileManager.default.fileExists(atPath: url.path),
@@ -186,7 +211,7 @@ final class TranscriptWatcher {
         }
         let lines = content.components(separatedBy: .newlines)
         for line in lines.reversed() {
-            if let reply = parseModelReply(line: line, conversationID: conversationID) {
+            if let reply = parseModelReply(line: line, conversationID: conversationID, includeProgress: false) {
                 return reply
             }
         }
@@ -279,7 +304,7 @@ final class TranscriptWatcher {
 
             if includeSubagents || cursor.isUserConversation == true {
                 for line in lines {
-                    if let reply = parseModelReply(line: line, conversationID: convID) {
+                    if let reply = parseModelReply(line: line, conversationID: convID, includeProgress: includeProgress) {
                         deliveredKeys.insert("\(reply.conversationID):\(reply.stepIndex):\(digest(reply.text))")
                     }
                 }
@@ -311,7 +336,7 @@ final class TranscriptWatcher {
             }
 
             for line in lines {
-                guard let reply = parseModelReply(line: line, conversationID: convID) else { continue }
+                guard let reply = parseModelReply(line: line, conversationID: convID, includeProgress: includeProgress) else { continue }
                 let key = "\(reply.conversationID):\(reply.stepIndex):\(digest(reply.text))"
                 if deliveredKeys.insert(key).inserted {
                     if activeConversationID == nil || convID == activeConversationID {

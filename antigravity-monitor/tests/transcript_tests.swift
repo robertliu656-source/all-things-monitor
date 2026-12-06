@@ -89,6 +89,14 @@ struct TranscriptTests {
         let sanitized = sanitizeForSpeech("## 标题\n**重要**内容和`代码`与[链接文字](https://example.com)")
         assertEqual(sanitized, "标题\n重要内容和代码与链接文字", "markdown sanitized")
 
+        // 7. 中间进展播报（update_focus）实时返回，但不覆盖 latestReplyForConversation 的正式回复
+        appendLine(#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"update_focus","args":{"focus":"发布 X 帖子并核对主页显示"}}]}"#, to: logB)
+        let rProgress = watcher.poll(activeConversationID: "conv-b")
+        assertEqual(rProgress.count, 1, "update_focus progress emitted")
+        assertEqual(rProgress.first?.text, "发布 X 帖子并核对主页显示", "progress text matches")
+        assertEqual(rProgress.first?.isProgress, true, "progress flag set")
+        assertEqual(watcher.latestReplyForConversation("conv-b")?.text, "对话B的新后台回复", "replay still targets formal reply")
+
         print("ALL TRANSCRIPT TESTS PASSED")
     }
 }
