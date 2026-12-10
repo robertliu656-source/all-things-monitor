@@ -2,7 +2,7 @@ import Cocoa
 import ApplicationServices
 import Carbon
 
-let appVersion = "0.1.2"
+let appVersion = "0.1.3"
 let youtubePWABundleID = "com.google.Chrome.app.agimnkijcaahngcdmfeangaknmldooml"
 let chromeBundleID = "com.google.Chrome"
 
@@ -192,11 +192,12 @@ final class YouTubeAXReader {
     }
 }
 
-final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizerDelegate {
-    let synth = NSSpeechSynthesizer()
+final class YouTubeMonitor: NSObject, NSApplicationDelegate {
+    var speechEngine: HybridSpeechEngine!
     var statusItem: NSStatusItem!
     let menu = NSMenu()
     let stateItem = NSMenuItem()
+    let engineItem = NSMenuItem()
     let liveModeItem = NSMenuItem()
     var timer: Timer?
 
@@ -235,11 +236,16 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
         let configURL = supportDir.appendingPathComponent("config.txt")
         if !FileManager.default.fileExists(atPath: configURL.path) {
             let defaults = """
+            tts_engine=system
             voice=system
-            wpm=260
+            wpm=700
             volume=1.0
             poll_seconds=0.25
             settle_seconds=0.35
+            edge_voice=zh-CN-YunxiNeural
+            edge_rate=+75%
+            edge_volume=+50%
+            edge_timeout_seconds=5.0
             """
             try? (defaults + "\n").write(to: configURL, atomically: true, encoding: .utf8)
         }
@@ -259,18 +265,39 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
         let pollSeconds = max(0.15, Double(settings["poll_seconds"] ?? "0.25") ?? 0.25)
 
         let voiceQuery = (settings["voice"] ?? "system").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !voiceQuery.isEmpty && voiceQuery.lowercased() != "system" {
-            let matchedVoice = NSSpeechSynthesizer.availableVoices.first {
-                (NSSpeechSynthesizer.attributes(forVoice: $0)[.name] as? String ?? "")
-                    .localizedCaseInsensitiveContains(voiceQuery)
-            }
-            if let voice = matchedVoice {
-                synth.setVoice(voice)
+        let engineRaw = (settings["tts_engine"] ?? "system").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ttsEngine: TTSEngine = engineRaw == "edge" ? .edge : .system
+        let edgeVoice = (settings["edge_voice"] ?? "zh-CN-YunxiNeural").trimmingCharacters(in: .whitespacesAndNewlines)
+        let edgeRate = (settings["edge_rate"] ?? "+75%").trimmingCharacters(in: .whitespacesAndNewlines)
+        let edgeVolume = (settings["edge_volume"] ?? "+50%").trimmingCharacters(in: .whitespacesAndNewlines)
+        let edgeTimeout = max(1.0, Double(settings["edge_timeout_seconds"] ?? "5.0") ?? 5.0)
+        let edgePython = (settings["edge_python"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let ttsConfig = EdgeTTSConfig(
+            engine: ttsEngine,
+            edgeVoice: edgeVoice.isEmpty ? "zh-CN-YunxiNeural" : edgeVoice,
+            edgeRate: edgeRate.isEmpty ? "+75%" : edgeRate,
+            edgeVolume: edgeVolume.isEmpty ? "+50%" : edgeVolume,
+            edgeTimeoutSeconds: edgeTimeout,
+            edgePythonPath: edgePython,
+            systemVoiceQuery: voiceQuery,
+            systemWPM: Float(settings["wpm"] ?? "700") ?? 700,
+            volume: Float(settings["volume"] ?? "1.0") ?? 1.0,
+            cacheSubdirName: "youtube-monitor-tts"
+        )
+        speechEngine = HybridSpeechEngine(config: ttsConfig) { [weak self] msg in
+            self?.log(msg)
+        }
+        speechEngine.onStateChanged = { [weak self] in
+            self?.updateEngineMenuTitle()
+        }
+        speechEngine.onAllFinished = { [weak self] in
+            guard let self else { return }
+            let gen = self.speechGeneration
+            DispatchQueue.main.async {
+                self.playNextLive(expectedGeneration: gen)
             }
         }
-        synth.rate = Float(settings["wpm"] ?? "260") ?? 260
-        synth.volume = Float(settings["volume"] ?? "1.0") ?? 1.0
-        synth.delegate = self
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "YT 字幕"
@@ -279,6 +306,11 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
         stateItem.title = "待命：等待 YouTube 字幕"
         stateItem.isEnabled = false
         menu.addItem(stateItem)
+
+        engineItem.target = self
+        engineItem.action = #selector(toggleEngine)
+        updateEngineMenuTitle()
+        menu.addItem(engineItem)
         menu.addItem(NSMenuItem.separator())
 
         let readNowItem = NSMenuItem(title: "朗读当前字幕（Control+Command+.）", action: #selector(readCurrentCaption), keyEquivalent: "")
@@ -325,7 +357,7 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
             self?.scan(forceSearch: false)
         }
         RunLoop.main.add(timer!, forMode: .common)
-        log("started version=\(appVersion) voice=\(voiceQuery) poll=\(pollSeconds) settle=\(tracker.settleSeconds)")
+        log("started version=\(appVersion) engine=\(ttsEngine.rawValue) edge_voice=\(ttsConfig.edgeVoice) edge_rate=\(ttsConfig.edgeRate) edge_volume=\(ttsConfig.edgeVolume) edge_timeout=\(ttsConfig.edgeTimeoutSeconds) fallback_voice=\(voiceQuery) poll=\(pollSeconds) settle=\(tracker.settleSeconds)")
         scan(forceSearch: true)
     }
 
@@ -386,14 +418,28 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
         }
     }
 
+    func updateEngineMenuTitle() {
+        engineItem.title = speechEngine.currentEngine == .edge
+            ? "语音引擎：微软云希（点击切本地）"
+            : "语音引擎：本地语音（点击切云希）"
+    }
+
+    @objc func toggleEngine() {
+        let next: TTSEngine = speechEngine.currentEngine == .edge ? .system : .edge
+        speechEngine.setEngine(next)
+        updateEngineMenuTitle()
+    }
+
     func speakImmediate(_ text: String, reason: String) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
         speechGeneration += 1
         liveQueue.removeAll()
-        synth.stopSpeaking()
-        let accepted = synth.startSpeaking(cleaned)
-        log("speak reason=\(reason) accepted=\(accepted) chars=\(cleaned.count)")
+        let segs = speechEngine.currentEngine == .edge
+            ? splitSpeechSegments(cleaned, maxChars: 150, firstMaxChars: 85)
+            : [cleaned]
+        log("speak reason=\(reason) chars=\(cleaned.count) segments=\(segs.count)")
+        speechEngine.play(segments: segs)
     }
 
     func enqueueLiveSpeech(_ text: String) {
@@ -418,18 +464,10 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
 
     func playNextLive(expectedGeneration: Int) {
         guard expectedGeneration == speechGeneration else { return }
-        guard !synth.isSpeaking, !liveQueue.isEmpty else { return }
+        guard !speechEngine.isSpeaking, !liveQueue.isEmpty else { return }
         let next = liveQueue.removeFirst()
-        let accepted = synth.startSpeaking(next)
-        log("speak reason=live_follow accepted=\(accepted) chars=\(next.count)")
-    }
-
-    func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) {
-        guard finishedSpeaking else { return }
-        let gen = speechGeneration
-        DispatchQueue.main.async {
-            self.playNextLive(expectedGeneration: gen)
-        }
+        log("speak reason=live_follow chars=\(next.count)")
+        speechEngine.play(segments: [next])
     }
 
     func writeStatus(scanMs: Int) {
@@ -440,8 +478,9 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
             "version": appVersion,
             "pid": ProcessInfo.processInfo.processIdentifier,
             "permission": AXIsProcessTrusted(),
+            "tts_engine": speechEngine.currentEngine.rawValue,
             "live_follow": liveFollowEnabled,
-            "speaking": synth.isSpeaking,
+            "speaking": speechEngine.isSpeaking,
             "app": currentAppName,
             "has_live_caption": !tracker.liveText.isEmpty,
             "history_count": tracker.history.count,
@@ -558,7 +597,7 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
         pendingSingleReadWork = nil
         speechGeneration += 1
         liveQueue.removeAll()
-        synth.stopSpeaking()
+        speechEngine.stop()
         log("stopped=true")
     }
 
@@ -569,7 +608,7 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
     }
 
     @objc func quitApp() {
-        synth.stopSpeaking()
+        speechEngine.shutdown()
         NSApp.terminate(nil)
     }
 }

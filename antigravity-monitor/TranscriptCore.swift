@@ -26,23 +26,29 @@ struct ActiveConversation: Equatable {
     let viewedAt: TimeInterval
 }
 
-/// 解析 annotations/<conv-id>.pbtxt 中的 title 与 last_user_view_time。
-func parseAnnotation(_ content: String, conversationID: String) -> ActiveConversation? {
-    var seconds: Double = 0
-    var nanos: Double = 0
+/// 解析 annotations/<conv-id>.pbtxt 中的 title 与可选的 last_user_view_time。
+func parseAnnotation(_ content: String, conversationID: String, fallbackViewedAt: TimeInterval? = nil) -> ActiveConversation? {
+    var viewedAt: TimeInterval? = nil
     if let secRegex = try? NSRegularExpression(pattern: #"last_user_view_time:\s*\{[^}]*seconds:\s*(\d+)"#),
        let match = secRegex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)),
        let r1 = Range(match.range(at: 1), in: content),
        let sec = Double(content[r1]) {
-        seconds = sec
-    } else {
-        return nil
+        var nanos: Double = 0
+        if let nanoRegex = try? NSRegularExpression(pattern: #"last_user_view_time:\s*\{[^}]*nanos:\s*(\d+)"#),
+           let nMatch = nanoRegex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)),
+           let nr1 = Range(nMatch.range(at: 1), in: content),
+           let ns = Double(content[nr1]) {
+            nanos = ns
+        }
+        viewedAt = sec + nanos / 1_000_000_000.0
     }
-    if let nanoRegex = try? NSRegularExpression(pattern: #"last_user_view_time:\s*\{[^}]*nanos:\s*(\d+)"#),
-       let match = nanoRegex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)),
-       let r1 = Range(match.range(at: 1), in: content),
-       let ns = Double(content[r1]) {
-        nanos = ns
+
+    let effectiveTime: TimeInterval
+    switch (viewedAt, fallbackViewedAt) {
+    case let (v?, f?): effectiveTime = max(v, f)
+    case let (v?, nil): effectiveTime = v
+    case let (nil, f?): effectiveTime = f
+    case (nil, nil): return nil
     }
 
     var title = ""
@@ -60,27 +66,40 @@ func parseAnnotation(_ content: String, conversationID: String) -> ActiveConvers
     return ActiveConversation(
         conversationID: conversationID,
         title: title.isEmpty ? String(conversationID.prefix(8)) : title,
-        viewedAt: seconds + nanos / 1_000_000_000.0
+        viewedAt: effectiveTime
     )
 }
 
-func resolveActiveConversation(annotationsDir: URL) -> ActiveConversation? {
+func resolveActiveConversation(
+    annotationsDir: URL,
+    extraActivity: [String: TimeInterval] = [:]
+) -> ActiveConversation? {
     let fm = FileManager.default
-    guard let files = try? fm.contentsOfDirectory(
+    let files = (try? fm.contentsOfDirectory(
         at: annotationsDir,
         includingPropertiesForKeys: nil,
         options: [.skipsHiddenFiles]
-    ) else {
-        return nil
-    }
+    )) ?? []
 
+    var seen = Set<String>()
     var best: ActiveConversation?
     for file in files where file.pathExtension == "pbtxt" {
         guard let content = try? String(contentsOf: file, encoding: .utf8) else { continue }
         let convID = file.deletingPathExtension().lastPathComponent
-        guard let parsed = parseAnnotation(content, conversationID: convID) else { continue }
+        seen.insert(convID)
+        guard let parsed = parseAnnotation(content, conversationID: convID, fallbackViewedAt: extraActivity[convID]) else { continue }
         if best == nil || parsed.viewedAt > best!.viewedAt {
             best = parsed
+        }
+    }
+    for (convID, ts) in extraActivity where !seen.contains(convID) {
+        let candidate = ActiveConversation(
+            conversationID: convID,
+            title: String(convID.prefix(8)),
+            viewedAt: ts
+        )
+        if best == nil || candidate.viewedAt > best!.viewedAt {
+            best = candidate
         }
     }
     return best
@@ -107,10 +126,11 @@ func sanitizeForSpeech(_ text: String) -> String {
     return result.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-func splitSegments(_ text: String, maxChars: Int = 220) -> [String] {
+func splitSegments(_ text: String, maxChars: Int = 220, firstMaxChars: Int? = nil) -> [String] {
     let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleaned.isEmpty else { return [] }
-    guard cleaned.count > maxChars else { return [cleaned] }
+    let firstLimit = max(30, firstMaxChars ?? maxChars)
+    guard cleaned.count > firstLimit else { return [cleaned] }
 
     let delimiters = Set<Character>(["。", "！", "？", "；", ".", "!", "?", "\n"])
     var result = [String]()
@@ -118,7 +138,9 @@ func splitSegments(_ text: String, maxChars: Int = 220) -> [String] {
 
     for ch in cleaned {
         current.append(ch)
-        if current.count >= maxChars || (delimiters.contains(ch) && current.count >= maxChars / 2) {
+        let limit = result.isEmpty ? firstLimit : maxChars
+        let softMin = result.isEmpty ? min(32, limit / 2) : limit / 2
+        if current.count >= limit || (delimiters.contains(ch) && current.count >= softMin) {
             let piece = current.trimmingCharacters(in: .whitespacesAndNewlines)
             if !piece.isEmpty { result.append(piece) }
             current = ""
@@ -127,6 +149,42 @@ func splitSegments(_ text: String, maxChars: Int = 220) -> [String] {
     let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
     if !tail.isEmpty { result.append(tail) }
     return result
+}
+
+private let isoFormatterStandard: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    return f
+}()
+
+private let isoFormatterFractional: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+}()
+
+func parseISO8601Timestamp(_ raw: String?) -> TimeInterval? {
+    guard let raw, !raw.isEmpty else { return nil }
+    if let date = isoFormatterFractional.date(from: raw) ?? isoFormatterStandard.date(from: raw) {
+        return date.timeIntervalSince1970
+    }
+    return nil
+}
+
+/// 识别用户显式发送的消息（USER_INPUT + USER_EXPLICIT）。
+/// stepIndex > 0 表示用户在已有对话中继续发言，可用于弥补 annotations/last_user_view_time 未及时刷新的情况。
+func parseUserInputEvent(line: String, fallbackTime: TimeInterval = Date().timeIntervalSince1970) -> (stepIndex: Int, timestamp: TimeInterval)? {
+    guard let data = line.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return nil
+    }
+    guard (obj["source"] as? String) == "USER_EXPLICIT",
+          (obj["type"] as? String) == "USER_INPUT" else {
+        return nil
+    }
+    let stepIndex = obj["step_index"] as? Int ?? -1
+    let ts = parseISO8601Timestamp(obj["created_at"] as? String) ?? fallbackTime
+    return (stepIndex, ts)
 }
 
 func isUserConversationFirstLine(_ line: String) -> Bool? {
@@ -185,6 +243,7 @@ final class TranscriptWatcher {
 
     private var cursors = [String: FileCursor]()
     private var deliveredKeys = Set<String>()
+    private(set) var lastInteractiveInputAt = [String: TimeInterval]()
     private(set) var initialized = false
 
     init(brainDir: URL, recentLimit: Int = 16, includeSubagents: Bool = false, includeProgress: Bool = true) {
@@ -304,6 +363,12 @@ final class TranscriptWatcher {
 
             if includeSubagents || cursor.isUserConversation == true {
                 for line in lines {
+                    if let input = parseUserInputEvent(line: line), input.stepIndex > 0 {
+                        let prev = lastInteractiveInputAt[convID] ?? 0
+                        if input.timestamp > prev {
+                            lastInteractiveInputAt[convID] = input.timestamp
+                        }
+                    }
                     if let reply = parseModelReply(line: line, conversationID: convID, includeProgress: includeProgress) {
                         deliveredKeys.insert("\(reply.conversationID):\(reply.stepIndex):\(digest(reply.text))")
                     }
@@ -313,15 +378,19 @@ final class TranscriptWatcher {
         initialized = true
     }
 
-    /// 扫描新增回复。所有活跃文件的游标都会同步推进，但只返回当前对话（activeConversationID）的新回复。
-    func poll(activeConversationID: String?) -> [TranscriptReply] {
+    /// 扫描新增回复。所有活跃文件的游标都会同步推进；先读取并更新交互发言时间戳，
+    /// 再通过 resolveActiveID 决定当前活跃对话，避免 Antigravity 未刷新 last_user_view_time 时漏读当前对话的新回复。
+    func poll(
+        activeConversationID: String?,
+        resolveActiveID: (([String: TimeInterval]) -> String?)? = nil
+    ) -> [TranscriptReply] {
         if !initialized {
             bootstrap(activeConversationID: activeConversationID)
             return []
         }
 
         let files = discoverTranscriptFiles(alwaysInclude: activeConversationID)
-        var activeNewReplies = [TranscriptReply]()
+        var newlyParsed = [TranscriptReply]()
 
         for (convID, url, _) in files {
             var cursor = cursors[convID] ?? FileCursor()
@@ -336,16 +405,21 @@ final class TranscriptWatcher {
             }
 
             for line in lines {
+                if let input = parseUserInputEvent(line: line), input.stepIndex > 0 {
+                    let prev = lastInteractiveInputAt[convID] ?? 0
+                    if input.timestamp > prev {
+                        lastInteractiveInputAt[convID] = input.timestamp
+                    }
+                }
                 guard let reply = parseModelReply(line: line, conversationID: convID, includeProgress: includeProgress) else { continue }
                 let key = "\(reply.conversationID):\(reply.stepIndex):\(digest(reply.text))"
                 if deliveredKeys.insert(key).inserted {
-                    if activeConversationID == nil || convID == activeConversationID {
-                        activeNewReplies.append(reply)
-                    }
+                    newlyParsed.append(reply)
                 }
             }
         }
 
-        return activeNewReplies
+        let effectiveActiveID = resolveActiveID?(lastInteractiveInputAt) ?? activeConversationID
+        return newlyParsed.filter { effectiveActiveID == nil || $0.conversationID == effectiveActiveID }
     }
 }

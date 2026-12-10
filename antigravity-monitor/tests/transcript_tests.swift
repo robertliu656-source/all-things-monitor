@@ -97,6 +97,36 @@ struct TranscriptTests {
         assertEqual(rProgress.first?.isProgress, true, "progress flag set")
         assertEqual(watcher.latestReplyForConversation("conv-b")?.text, "对话B的新后台回复", "replay still targets formal reply")
 
+        // 8. 复现漏读场景：conv-a 的 last_user_view_time 未更新（仍落后于 conv-b=3000），
+        //    但用户在 conv-a 发送了新消息（step_index > 0），同轮或随后收到的回复必须切回 conv-a 并朗读
+        appendLine(#"{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"1970-01-01T00:58:20Z","content":"用户回到A继续提问"}"#, to: logA)
+        appendLine(#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"对话A在未刷新view_time后的新回复"}"#, to: logA)
+        var resolvedConv = "conv-b"
+        let rStaleView = watcher.poll(activeConversationID: resolvedConv) { activity in
+            if let active = resolveActiveConversation(annotationsDir: annotations, extraActivity: activity) {
+                resolvedConv = active.conversationID
+            }
+            return resolvedConv
+        }
+        assertEqual(resolvedConv, "conv-a", "interactive USER_INPUT switches active to conv-a despite stale last_user_view_time")
+        assertEqual(rStaleView.count, 1, "reply in conv-a emitted in same poll tick")
+        assertEqual(rStaleView.first?.text, "对话A在未刷新view_time后的新回复", "reply text matches conv-a")
+
+        // 9. 后台定时自动化任务（只有 step_index=0 且 pbtxt 无 last_user_view_time）不应抢占当前活跃对话
+        let logAuto = transcriptURL(brain: brain, conv: "conv-auto")
+        try! #"title:"后台定时任务""#
+            .write(to: annotations.appendingPathComponent("conv-auto.pbtxt"), atomically: true, encoding: .utf8)
+        appendLine(#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"1970-01-01T01:06:40Z","content":"定时任务提示词"}"#, to: logAuto)
+        appendLine(#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"定时任务回复不应朗读"}"#, to: logAuto)
+        let rAuto = watcher.poll(activeConversationID: resolvedConv) { activity in
+            if let active = resolveActiveConversation(annotationsDir: annotations, extraActivity: activity) {
+                resolvedConv = active.conversationID
+            }
+            return resolvedConv
+        }
+        assertEqual(resolvedConv, "conv-a", "background automation must not hijack active conversation")
+        assertEqual(rAuto, [], "background automation reply must not be spoken")
+
         print("ALL TRANSCRIPT TESTS PASSED")
     }
 }

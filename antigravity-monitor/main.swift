@@ -1,17 +1,17 @@
 import Cocoa
 import Carbon
 
-let appVersion = "0.1.3"
+let appVersion = "0.1.5"
 
-final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizerDelegate {
-    let synth = NSSpeechSynthesizer()
+final class AntigravityMonitor: NSObject, NSApplicationDelegate {
+    var speechEngine: HybridSpeechEngine!
     var statusItem: NSStatusItem!
     let menu = NSMenu()
     let stateItem = NSMenuItem()
+    let engineItem = NSMenuItem()
     var timer: Timer?
 
     var watcher: TranscriptWatcher!
-    var queue = [String]()
     var currentConversationID = ""
     var currentConversationTitle = ""
     var currentConversationReply = ""
@@ -50,14 +50,19 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
         let configURL = supportDir.appendingPathComponent("config.txt")
         if !FileManager.default.fileExists(atPath: configURL.path) {
             let defaults = """
+            tts_engine=system
             voice=system
-            wpm=260
+            wpm=700
             volume=1.0
             poll_seconds=0.3
             recent_files=16
             max_chars=220
             include_subagents=false
             speak_progress=true
+            edge_voice=zh-CN-YunxiNeural
+            edge_rate=+75%
+            edge_volume=+50%
+            edge_timeout_seconds=5.0
             """
             try? (defaults + "\n").write(to: configURL, atomically: true, encoding: .utf8)
         }
@@ -87,18 +92,31 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
         )
 
         let voiceQuery = (settings["voice"] ?? "system").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !voiceQuery.isEmpty && voiceQuery.lowercased() != "system" {
-            let matchedVoice = NSSpeechSynthesizer.availableVoices.first {
-                (NSSpeechSynthesizer.attributes(forVoice: $0)[.name] as? String ?? "")
-                    .localizedCaseInsensitiveContains(voiceQuery)
-            }
-            if let voice = matchedVoice {
-                synth.setVoice(voice)
-            }
+        let engineRaw = (settings["tts_engine"] ?? "system").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ttsEngine: TTSEngine = engineRaw == "edge" ? .edge : .system
+        let edgeVoice = (settings["edge_voice"] ?? "zh-CN-YunxiNeural").trimmingCharacters(in: .whitespacesAndNewlines)
+        let edgeRate = (settings["edge_rate"] ?? "+75%").trimmingCharacters(in: .whitespacesAndNewlines)
+        let edgeVolume = (settings["edge_volume"] ?? "+50%").trimmingCharacters(in: .whitespacesAndNewlines)
+        let edgeTimeout = max(1.0, Double(settings["edge_timeout_seconds"] ?? "5.0") ?? 5.0)
+        let edgePython = (settings["edge_python"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let ttsConfig = EdgeTTSConfig(
+            engine: ttsEngine,
+            edgeVoice: edgeVoice.isEmpty ? "zh-CN-YunxiNeural" : edgeVoice,
+            edgeRate: edgeRate.isEmpty ? "+75%" : edgeRate,
+            edgeVolume: edgeVolume.isEmpty ? "+50%" : edgeVolume,
+            edgeTimeoutSeconds: edgeTimeout,
+            edgePythonPath: edgePython,
+            systemVoiceQuery: voiceQuery,
+            systemWPM: Float(settings["wpm"] ?? "700") ?? 700,
+            volume: Float(settings["volume"] ?? "1.0") ?? 1.0
+        )
+        speechEngine = HybridSpeechEngine(config: ttsConfig) { [weak self] msg in
+            self?.log(msg)
         }
-        synth.rate = Float(settings["wpm"] ?? "260") ?? 260
-        synth.volume = Float(settings["volume"] ?? "1.0") ?? 1.0
-        synth.delegate = self
+        speechEngine.onStateChanged = { [weak self] in
+            self?.updateStateTitle()
+        }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "AGY 朗读"
@@ -107,6 +125,10 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
         stateItem.title = "监听中：等待当前对话"
         stateItem.isEnabled = false
         menu.addItem(stateItem)
+
+        engineItem.target = self
+        engineItem.action = #selector(toggleEngine)
+        menu.addItem(engineItem)
         menu.addItem(NSMenuItem.separator())
 
         let actions: [(String, Selector)] = [
@@ -131,7 +153,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
             self?.scan()
         }
         RunLoop.main.add(timer!, forMode: .common)
-        log("started version=\(appVersion) voice=\(voiceQuery) poll=\(pollSeconds) recent=\(recentFiles)")
+        log("started version=\(appVersion) engine=\(ttsEngine.rawValue) edge_voice=\(ttsConfig.edgeVoice) edge_rate=\(ttsConfig.edgeRate) edge_volume=\(ttsConfig.edgeVolume) edge_timeout=\(ttsConfig.edgeTimeoutSeconds) fallback_voice=\(voiceQuery) poll=\(pollSeconds) recent=\(recentFiles)")
         scan()
     }
 
@@ -193,8 +215,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        queue.removeAll()
-        synth.stopSpeaking()
+        speechEngine.stop()
         muted = false
         paused = false
         scan()
@@ -202,8 +223,12 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
         return false
     }
 
-    func refreshActiveConversation() {
-        guard let active = resolveActiveConversation(annotationsDir: defaultAnnotationsDir) else {
+    func refreshActiveConversation(extraActivity: [String: TimeInterval]? = nil) {
+        let activity = extraActivity ?? watcher?.lastInteractiveInputAt ?? [:]
+        guard let active = resolveActiveConversation(
+            annotationsDir: defaultAnnotationsDir,
+            extraActivity: activity
+        ) else {
             return
         }
         if active.conversationID != currentConversationID {
@@ -211,8 +236,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
             currentConversationID = active.conversationID
             currentConversationTitle = active.title
             if !switchedFromEmpty {
-                queue.removeAll()
-                synth.stopSpeaking()
+                speechEngine.stop()
                 paused = false
             }
             currentConversationReply = watcher.latestReplyForConversation(active.conversationID)?.text ?? ""
@@ -223,13 +247,16 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
     }
 
     func updateStateTitle() {
+        engineItem.title = speechEngine.currentEngine == .edge
+            ? "语音引擎：微软云希（点击切本地）"
+            : "语音引擎：本地语音（点击切云希）"
         if muted {
             stateItem.title = "已静音"
         } else if paused {
             stateItem.title = "已暂停"
         } else if !FileManager.default.fileExists(atPath: defaultBrainDir.path) {
             stateItem.title = "等待 Antigravity 日志目录"
-        } else if synth.isSpeaking {
+        } else if speechEngine.isSpeaking {
             stateItem.title = currentConversationTitle.isEmpty ? "正在朗读当前对话" : "朗读中：\(currentConversationTitle)"
         } else {
             stateItem.title = currentConversationTitle.isEmpty ? "监听中：当前对话" : "监听中：\(currentConversationTitle)"
@@ -246,10 +273,11 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
             "brain_dir_exists": FileManager.default.fileExists(atPath: defaultBrainDir.path),
             "active_conversation": currentConversationID,
             "active_title": currentConversationTitle,
+            "tts_engine": speechEngine.currentEngine.rawValue,
             "paused": paused,
             "muted": muted,
-            "queue": queue.count,
-            "speaking": synth.isSpeaking,
+            "queue": speechEngine.remainingCount,
+            "speaking": speechEngine.isSpeaking,
             "status": stateItem.title,
             "scan_ms": scanMs,
             "updatedAt": now.timeIntervalSince1970,
@@ -269,7 +297,11 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
 
         refreshActiveConversation()
         let activeID = currentConversationID.isEmpty ? nil : currentConversationID
-        let newReplies = watcher.poll(activeConversationID: activeID)
+        let newReplies = watcher.poll(activeConversationID: activeID) { [weak self] inputActivity in
+            guard let self else { return activeID }
+            self.refreshActiveConversation(extraActivity: inputActivity)
+            return self.currentConversationID.isEmpty ? nil : self.currentConversationID
+        }
 
         guard let latest = newReplies.last else { return }
         if let latestFormal = newReplies.last(where: { !$0.isProgress }) {
@@ -282,34 +314,23 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
         }
 
         let spoken = sanitizeForSpeech(latest.text)
-        let segments = splitSegments(spoken, maxChars: maxSegmentChars)
+        let segMax = speechEngine.currentEngine == .edge ? min(maxSegmentChars, 150) : maxSegmentChars
+        let firstMax: Int? = speechEngine.currentEngine == .edge ? 85 : nil
+        let segments = splitSegments(spoken, maxChars: segMax, firstMaxChars: firstMax)
         guard !segments.isEmpty else { return }
 
         if paused {
             paused = false
             log("auto_resumed_on_new_reply=true")
         }
-        queue.removeAll()
-        synth.stopSpeaking()
-        queue.append(contentsOf: segments)
         log("queued_reply conv=\(latest.conversationID.prefix(8)) step=\(latest.stepIndex) progress=\(latest.isProgress) chars=\(spoken.count) segments=\(segments.count)")
-        DispatchQueue.main.async { self.playNext() }
+        speechEngine.play(segments: segments)
     }
 
-    func playNext() {
-        guard !muted, !paused, !synth.isSpeaking, !queue.isEmpty else { return }
-        let nextText = queue.removeFirst()
-        let accepted = synth.startSpeaking(nextText)
-        log("speech_start accepted=\(accepted) chars=\(nextText.count)")
+    @objc func toggleEngine() {
+        let next: TTSEngine = speechEngine.currentEngine == .edge ? .system : .edge
+        speechEngine.setEngine(next)
         updateStateTitle()
-    }
-
-    func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) {
-        log("speech_finish complete=\(finishedSpeaking)")
-        DispatchQueue.main.async {
-            self.playNext()
-            self.updateStateTitle()
-        }
     }
 
     func handleSlashPress() {
@@ -327,10 +348,9 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
     @objc func togglePause() {
         paused.toggle()
         if paused {
-            synth.pauseSpeaking(at: .immediateBoundary)
+            speechEngine.pause()
         } else {
-            synth.continueSpeaking()
-            playNext()
+            speechEngine.resume()
         }
         updateStateTitle()
         log("paused=\(paused)")
@@ -339,8 +359,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
     @objc func toggleMute() {
         muted.toggle()
         if muted {
-            queue.removeAll()
-            synth.stopSpeaking()
+            speechEngine.stop()
         }
         updateStateTitle()
         log("muted=\(muted)")
@@ -356,12 +375,13 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
         guard !currentConversationReply.isEmpty else { return }
         muted = false
         paused = false
-        queue.removeAll()
-        synth.stopSpeaking()
         let spoken = sanitizeForSpeech(currentConversationReply)
-        queue.append(contentsOf: splitSegments(spoken, maxChars: maxSegmentChars))
+        let segMax = speechEngine.currentEngine == .edge ? min(maxSegmentChars, 150) : maxSegmentChars
+        let firstMax: Int? = speechEngine.currentEngine == .edge ? 85 : nil
+        let segments = splitSegments(spoken, maxChars: segMax, firstMaxChars: firstMax)
+        guard !segments.isEmpty else { return }
         log("replay conv=\(currentConversationID.prefix(8)) chars=\(spoken.count)")
-        DispatchQueue.main.async { self.playNext() }
+        speechEngine.play(segments: segments)
     }
 
     @objc func copyLatest() {
@@ -378,8 +398,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
     }
 
     @objc func skipCurrent() {
-        synth.stopSpeaking()
-        DispatchQueue.main.async { self.playNext() }
+        speechEngine.skipCurrent()
         log("skipped=true")
     }
 
@@ -390,7 +409,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthes
     }
 
     @objc func quitApp() {
-        synth.stopSpeaking()
+        speechEngine.shutdown()
         NSApp.terminate(nil)
     }
 }

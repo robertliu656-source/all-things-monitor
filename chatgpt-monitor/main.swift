@@ -2,7 +2,7 @@ import Cocoa
 import ApplicationServices
 import Carbon
 
-let appVersion = "0.1.2"
+let appVersion = "0.1.3"
 let targetBundleIDs = ["com.openai.codex", "com.openai.chat"]
 
 func axAttr(_ element: AXUIElement, _ key: String) -> AnyObject? {
@@ -160,15 +160,15 @@ func captureChatGPT() -> SnapshotResult {
     )
 }
 
-final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizerDelegate {
-    let synth = NSSpeechSynthesizer()
+final class ChatGPTMonitor: NSObject, NSApplicationDelegate {
+    var speechEngine: HybridSpeechEngine!
     var statusItem: NSStatusItem!
     let menu = NSMenu()
     let stateItem = NSMenuItem()
+    let engineItem = NSMenuItem()
     var timer: Timer?
 
     var tracker = ReplyTracker()
-    var queue = [String]()
     var latestRawText = ""
     var muted = false
     var paused = false
@@ -176,7 +176,6 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
     var hotkeys = [EventHotKeyRef?]()
     var slashAt: TimeInterval?
     var pendingPauseWorkItem: DispatchWorkItem?
-    var speechGeneration = 0
     var lastScan = Date.distantPast
     var lastStatusWrite = Date.distantPast
     var maxSegmentChars = 220
@@ -205,12 +204,17 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
         let configURL = supportDir.appendingPathComponent("config.txt")
         if !FileManager.default.fileExists(atPath: configURL.path) {
             let defaults = """
+            tts_engine=system
             voice=system
-            wpm=260
+            wpm=700
             volume=1.0
             poll_seconds=0.4
             settle_seconds=0.6
             max_chars=220
+            edge_voice=zh-CN-YunxiNeural
+            edge_rate=+75%
+            edge_volume=+50%
+            edge_timeout_seconds=5.0
             """
             try? (defaults + "\n").write(to: configURL, atomically: true, encoding: .utf8)
         }
@@ -231,18 +235,32 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
         maxSegmentChars = max(80, Int(settings["max_chars"] ?? "220") ?? 220)
 
         let voiceQuery = (settings["voice"] ?? "system").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !voiceQuery.isEmpty && voiceQuery.lowercased() != "system" {
-            let matchedVoice = NSSpeechSynthesizer.availableVoices.first {
-                (NSSpeechSynthesizer.attributes(forVoice: $0)[.name] as? String ?? "")
-                    .localizedCaseInsensitiveContains(voiceQuery)
-            }
-            if let voice = matchedVoice {
-                synth.setVoice(voice)
-            }
+        let engineRaw = (settings["tts_engine"] ?? "system").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ttsEngine: TTSEngine = engineRaw == "edge" ? .edge : .system
+        let edgeVoice = (settings["edge_voice"] ?? "zh-CN-YunxiNeural").trimmingCharacters(in: .whitespacesAndNewlines)
+        let edgeRate = (settings["edge_rate"] ?? "+75%").trimmingCharacters(in: .whitespacesAndNewlines)
+        let edgeVolume = (settings["edge_volume"] ?? "+50%").trimmingCharacters(in: .whitespacesAndNewlines)
+        let edgeTimeout = max(1.0, Double(settings["edge_timeout_seconds"] ?? "5.0") ?? 5.0)
+        let edgePython = (settings["edge_python"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let ttsConfig = EdgeTTSConfig(
+            engine: ttsEngine,
+            edgeVoice: edgeVoice.isEmpty ? "zh-CN-YunxiNeural" : edgeVoice,
+            edgeRate: edgeRate.isEmpty ? "+75%" : edgeRate,
+            edgeVolume: edgeVolume.isEmpty ? "+50%" : edgeVolume,
+            edgeTimeoutSeconds: edgeTimeout,
+            edgePythonPath: edgePython,
+            systemVoiceQuery: voiceQuery,
+            systemWPM: Float(settings["wpm"] ?? "700") ?? 700,
+            volume: Float(settings["volume"] ?? "1.0") ?? 1.0,
+            cacheSubdirName: "chatgpt-monitor-tts"
+        )
+        speechEngine = HybridSpeechEngine(config: ttsConfig) { [weak self] msg in
+            self?.log(msg)
         }
-        synth.rate = Float(settings["wpm"] ?? "260") ?? 260
-        synth.volume = Float(settings["volume"] ?? "1.0") ?? 1.0
-        synth.delegate = self
+        speechEngine.onStateChanged = { [weak self] in
+            self?.updateEngineMenuTitle()
+        }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "ChatGPT 朗读"
@@ -251,6 +269,11 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
         stateItem.title = "监听中：ChatGPT"
         stateItem.isEnabled = false
         menu.addItem(stateItem)
+
+        engineItem.target = self
+        engineItem.action = #selector(toggleEngine)
+        updateEngineMenuTitle()
+        menu.addItem(engineItem)
         menu.addItem(NSMenuItem.separator())
 
         let actions: [(String, Selector)] = [
@@ -280,7 +303,7 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
             self?.scan()
         }
         RunLoop.main.add(timer!, forMode: .common)
-        log("started version=\(appVersion) voice=\(voiceQuery) poll=\(pollSeconds) settle=\(tracker.settleSeconds)")
+        log("started version=\(appVersion) engine=\(ttsEngine.rawValue) edge_voice=\(ttsConfig.edgeVoice) edge_rate=\(ttsConfig.edgeRate) edge_volume=\(ttsConfig.edgeVolume) edge_timeout=\(ttsConfig.edgeTimeoutSeconds) fallback_voice=\(voiceQuery) poll=\(pollSeconds) settle=\(tracker.settleSeconds)")
         scan()
     }
 
@@ -350,25 +373,35 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
         return false
     }
 
+    func updateEngineMenuTitle() {
+        engineItem.title = speechEngine.currentEngine == .edge
+            ? "语音引擎：微软云希（点击切本地）"
+            : "语音引擎：本地语音（点击切云希）"
+    }
+
+    @objc func toggleEngine() {
+        let next: TTSEngine = speechEngine.currentEngine == .edge ? .system : .edge
+        speechEngine.setEngine(next)
+        updateEngineMenuTitle()
+    }
+
     func stopSpeechAndClearQueue() {
-        speechGeneration += 1
-        queue.removeAll()
-        synth.stopSpeaking()
+        speechEngine.stop()
     }
 
     func startSpeakingText(_ rawText: String, reason: String) {
         let spoken = sanitizeForSpeech(rawText)
-        let segments = splitSegments(spoken, maxChars: maxSegmentChars)
+        let segments: [String]
+        if speechEngine.currentEngine == .edge {
+            segments = splitSpeechSegments(spoken, maxChars: min(maxSegmentChars, 150), firstMaxChars: 85)
+        } else {
+            segments = splitSegments(spoken, maxChars: maxSegmentChars)
+        }
         guard !segments.isEmpty else { return }
 
-        stopSpeechAndClearQueue()
-        let gen = speechGeneration
-        queue.append(contentsOf: segments)
         let fp = digest(spoken)
         log("\(reason) id=\(fp.prefix(16)) chars=\(spoken.count) segments=\(segments.count)")
-        DispatchQueue.main.async {
-            self.playNext(expectedGeneration: gen)
-        }
+        speechEngine.play(segments: segments)
     }
 
     func enqueueSpeech(rawText: String, source: String) {
@@ -392,10 +425,11 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
             "version": appVersion,
             "pid": ProcessInfo.processInfo.processIdentifier,
             "permission": AXIsProcessTrusted(),
+            "tts_engine": speechEngine.currentEngine.rawValue,
             "paused": paused,
             "muted": muted,
-            "queue": queue.count,
-            "speaking": synth.isSpeaking,
+            "queue": speechEngine.remainingCount,
+            "speaking": speechEngine.isSpeaking,
             "context": currentContext,
             "status": stateItem.title,
             "scan_ms": scanMs,
@@ -463,25 +497,6 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
         }
     }
 
-    func playNext(expectedGeneration: Int? = nil) {
-        if let expected = expectedGeneration, expected != speechGeneration {
-            return
-        }
-        guard !muted, !paused, !synth.isSpeaking, !queue.isEmpty else { return }
-        let nextText = queue.removeFirst()
-        let accepted = synth.startSpeaking(nextText)
-        log("speech_start accepted=\(accepted) chars=\(nextText.count)")
-    }
-
-    func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) {
-        log("speech_finish complete=\(finishedSpeaking)")
-        guard finishedSpeaking else { return }
-        let gen = speechGeneration
-        DispatchQueue.main.async {
-            self.playNext(expectedGeneration: gen)
-        }
-    }
-
     func handleSlashPress() {
         let now = ProcessInfo.processInfo.systemUptime
         if let prev = slashAt, now - prev <= 0.45 {
@@ -492,7 +507,7 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
             log("double_slash replay=true")
         } else {
             slashAt = now
-            if synth.isSpeaking && !paused {
+            if speechEngine.isSpeaking && !paused {
                 // 正在朗读时第一下立刻静音暂停，手感最干脆；若 0.45 秒内接第二下则直接重读
                 togglePause()
             } else {
@@ -512,10 +527,9 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
     @objc func togglePause() {
         paused.toggle()
         if paused {
-            synth.pauseSpeaking(at: .immediateBoundary)
+            speechEngine.pause()
         } else {
-            synth.continueSpeaking()
-            playNext()
+            speechEngine.resume()
         }
         log("paused=\(paused)")
     }
@@ -552,12 +566,7 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
     }
 
     @objc func skipCurrent() {
-        speechGeneration += 1
-        let gen = speechGeneration
-        synth.stopSpeaking()
-        DispatchQueue.main.async {
-            self.playNext(expectedGeneration: gen)
-        }
+        speechEngine.skipCurrent()
         log("skipped=true")
     }
 
@@ -568,7 +577,7 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate, NSSpeechSynthesizer
     }
 
     @objc func quitApp() {
-        stopSpeechAndClearQueue()
+        speechEngine.shutdown()
         NSApp.terminate(nil)
     }
 }

@@ -130,32 +130,32 @@ build_app() {
     antigravity)
       src_dir="$ROOT_DIR/antigravity-monitor"
       app_name="Antigravity Monitor"
-      bin_name="AntigravityMonitor"
+      bin_name="Antigravity Monitor"
       bundle_id="com.openclose.antigravitymonitor"
-      swift_files=("$src_dir/TranscriptCore.swift" "$src_dir/main.swift")
+      swift_files=("$src_dir/TranscriptCore.swift" "$src_dir/EdgeTTSPlayer.swift" "$src_dir/main.swift")
       test_files=("$src_dir/TranscriptCore.swift" "$src_dir/tests/transcript_tests.swift")
       ;;
     chatgpt)
       src_dir="$ROOT_DIR/chatgpt-monitor"
       app_name="ChatGPT Monitor"
-      bin_name="ChatGPTMonitor"
+      bin_name="ChatGPT Monitor"
       bundle_id="com.openclose.chatgptmonitor"
-      swift_files=("$src_dir/TrackerCore.swift" "$src_dir/main.swift")
+      swift_files=("$src_dir/TrackerCore.swift" "$ROOT_DIR/antigravity-monitor/EdgeTTSPlayer.swift" "$src_dir/main.swift")
       test_files=("$src_dir/TrackerCore.swift" "$src_dir/tests/tracker_tests.swift")
       ;;
     grok)
       src_dir="$ROOT_DIR/grok-monitor"
       app_name="Grok Monitor"
-      bin_name="GrokMonitor"
+      bin_name="Grok Monitor"
       bundle_id="com.openclose.grokmonitor"
-      swift_files=("$src_dir/main.swift")
+      swift_files=("$ROOT_DIR/antigravity-monitor/EdgeTTSPlayer.swift" "$src_dir/main.swift")
       ;;
     youtube)
       src_dir="$ROOT_DIR/youtube-monitor"
       app_name="YouTube Monitor"
-      bin_name="YouTubeMonitor"
+      bin_name="YouTube Monitor"
       bundle_id="com.openclose.youtubemonitor"
-      swift_files=("$src_dir/CaptionCore.swift" "$src_dir/main.swift")
+      swift_files=("$src_dir/CaptionCore.swift" "$ROOT_DIR/antigravity-monitor/EdgeTTSPlayer.swift" "$src_dir/main.swift")
       test_files=("$src_dir/CaptionCore.swift" "$src_dir/tests/caption_tests.swift")
       ;;
   esac
@@ -173,11 +173,15 @@ build_app() {
   rm -rf "$app_bundle"
   mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
   cp "$src_dir/Info.plist" "$app_bundle/Contents/Info.plist"
+  if [[ -f "$ROOT_DIR/antigravity-monitor/edge_tts_worker.py" ]]; then
+    cp "$ROOT_DIR/antigravity-monitor/edge_tts_worker.py" "$app_bundle/Contents/Resources/edge_tts_worker.py"
+  fi
 
   swiftc -O "${swift_files[@]}" \
     -framework Cocoa \
     -framework Carbon \
     -framework ApplicationServices \
+    -framework AVFoundation \
     -o "$app_bundle/Contents/MacOS/$bin_name"
 
   codesign --force --deep --sign - "$app_bundle" >/dev/null 2>&1 || true
