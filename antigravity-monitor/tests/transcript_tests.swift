@@ -139,6 +139,12 @@ struct TranscriptTests {
         let noPunctSegs = splitSegments(noPunct, maxChars: 60, firstMaxChars: 60)
         assertEqual(noPunctSegs.contains { $0.contains("17.25%") }, true, "17.25% must not be torn even without punctuation: \(noPunctSegs)")
 
+        // 11. 流式追读按句切分测试：完整句子立刻切出，小数点 17.25 绝不切开，未写完的半句留待下次
+        let stream1 = extractStreamableSentences(from: "第一句已经写完。第二句价格是 17.")
+        assertEqual(stream1.chunks, ["第一句已经写完。"], "only completed sentence emitted, trailing 17. held back")
+        let stream2 = extractStreamableSentences(from: "第二句价格是 17.25 美元。第三句还在写")
+        assertEqual(stream2.chunks, ["第二句价格是 17.25 美元。"], "17.25 stays intact and emits on Chinese period")
+
         print("ALL TRANSCRIPT TESTS PASSED")
     }
 }

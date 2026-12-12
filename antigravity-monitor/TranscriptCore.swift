@@ -236,6 +236,80 @@ func splitSegments(_ text: String, maxChars: Int = 220, firstMaxChars: Int? = ni
     return result
 }
 
+/// 从尚未朗读的流式文本尾部提取所有已完成的完整句子（保护小数点、千分位逗号、时间冒号）。
+/// 返回可立刻送去朗读的句子数组，以及消费到的字符数（相对 unspoken 开头）。
+func extractStreamableSentences(from unspoken: String, clauseFlushThreshold: Int = 60) -> (chunks: [String], consumedCount: Int) {
+    guard !unspoken.isEmpty else { return ([], 0) }
+    let strongEnds: Set<Character> = ["。", "！", "？", "!", "?", "；", ";", "…", "\n"]
+    let clauseEnds: Set<Character> = ["，", ",", "、", "：", ":"]
+    let closingPunct: Set<Character> = ["”", "」", "’", "）", ")", "》", "】", "\""]
+
+    var chunks = [String]()
+    var start = unspoken.startIndex
+    var cur = start
+
+    while cur < unspoken.endIndex {
+        let ch = unspoken[cur]
+        var isStrong = strongEnds.contains(ch)
+        if ch == "." {
+            let prevIsDigit = cur > unspoken.startIndex && tcIsASCIIDigit(unspoken[unspoken.index(before: cur)])
+            let nextIdx = unspoken.index(after: cur)
+            // 流式场景下，如果 `.` 紧贴末尾且后面还没吐出空格，不要贸然切分（可能是小数 17. 还没吐出 25）
+            let nextIsSpace = nextIdx < unspoken.endIndex && (unspoken[nextIdx].isWhitespace || unspoken[nextIdx] == "\n")
+            isStrong = !prevIsDigit && nextIsSpace
+        }
+        if isStrong {
+            var end = unspoken.index(after: cur)
+            while end < unspoken.endIndex && closingPunct.contains(unspoken[end]) {
+                end = unspoken.index(after: end)
+            }
+            let rawPiece = String(unspoken[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawPiece.count >= 4 || (ch == "\n" && !rawPiece.isEmpty) {
+                chunks.append(rawPiece)
+                start = end
+                while start < unspoken.endIndex && unspoken[start].isWhitespace {
+                    start = unspoken.index(after: start)
+                }
+                cur = start
+                continue
+            }
+        }
+        cur = unspoken.index(after: cur)
+    }
+
+    // 如果还没有句号，但未读部分已经很长（>= clauseFlushThreshold），在安全逗号/顿号处先切一段开口，避免干等长句
+    let remaining = unspoken[start...]
+    if remaining.count >= clauseFlushThreshold {
+        var idx = remaining.endIndex
+        while idx > remaining.startIndex {
+            idx = remaining.index(before: idx)
+            let ch = remaining[idx]
+            guard clauseEnds.contains(ch) else { continue }
+            if ch == "," || ch == ":" {
+                let prevIsDigit = idx > remaining.startIndex && tcIsASCIIDigit(remaining[remaining.index(before: idx)])
+                let nextIdx = remaining.index(after: idx)
+                let nextIsDigit = nextIdx < remaining.endIndex && tcIsASCIIDigit(remaining[nextIdx])
+                if prevIsDigit && nextIsDigit { continue }
+            }
+            let after = remaining.index(after: idx)
+            if remaining.distance(from: remaining.startIndex, to: after) >= 18 {
+                let piece = String(remaining[..<after]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !piece.isEmpty {
+                    chunks.append(piece)
+                    start = after
+                    while start < unspoken.endIndex && unspoken[start].isWhitespace {
+                        start = unspoken.index(after: start)
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    let consumed = unspoken.distance(from: unspoken.startIndex, to: start)
+    return (chunks, consumed)
+}
+
 private let isoFormatterStandard: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime]

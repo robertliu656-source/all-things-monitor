@@ -10,7 +10,7 @@ struct EdgeTTSConfig {
     var engine: TTSEngine = .system
     var edgeVoice: String = "zh-CN-YunxiNeural"
     var edgeRate: String = "+75%"
-    var edgeVolume: String = "+50%"
+    var edgeVolume: String = "+0%"
     var edgeTimeoutSeconds: TimeInterval = 5.0
     var edgePythonPath: String = ""
     var systemVoiceQuery: String = "system"
@@ -415,6 +415,27 @@ final class HybridSpeechEngine: NSObject, NSSpeechSynthesizerDelegate, AVAudioPl
         segments = newSegments
         currentIndex = 0
         advancePlayback()
+    }
+
+    func enqueue(segments newSegments: [String]) {
+        let filtered = newSegments
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !filtered.isEmpty else { return }
+        if !isSpeaking && segments.isEmpty {
+            play(segments: filtered)
+            return
+        }
+        segments.append(contentsOf: filtered)
+        if config.engine == .edge && !paused {
+            if currentIndex + 1 < segments.count {
+                requestEdgeSynthesis(index: currentIndex + 1)
+            }
+            if currentIndex + 2 < segments.count {
+                requestEdgeSynthesis(index: currentIndex + 2)
+            }
+        }
+        onStateChanged?()
     }
 
     func stop() {

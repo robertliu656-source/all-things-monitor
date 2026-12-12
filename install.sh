@@ -132,7 +132,7 @@ build_app() {
       app_name="Antigravity Monitor"
       bin_name="Antigravity Monitor"
       bundle_id="com.openclose.antigravitymonitor"
-      swift_files=("$src_dir/TranscriptCore.swift" "$src_dir/EdgeTTSPlayer.swift" "$src_dir/main.swift")
+      swift_files=("$src_dir/TranscriptCore.swift" "$src_dir/EdgeTTSPlayer.swift" "$src_dir/AntigravityStreamReader.swift" "$src_dir/main.swift")
       test_files=("$src_dir/TranscriptCore.swift" "$src_dir/tests/transcript_tests.swift")
       ;;
     chatgpt)

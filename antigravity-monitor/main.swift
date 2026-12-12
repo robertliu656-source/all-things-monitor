@@ -1,7 +1,8 @@
 import Cocoa
 import Carbon
+import ApplicationServices
 
-let appVersion = "0.1.5"
+let appVersion = "0.2.0"
 
 final class AntigravityMonitor: NSObject, NSApplicationDelegate {
     var speechEngine: HybridSpeechEngine!
@@ -9,9 +10,22 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
     let menu = NSMenu()
     let stateItem = NSMenuItem()
     let engineItem = NSMenuItem()
+    let streamItem = NSMenuItem()
     var timer: Timer?
 
     var watcher: TranscriptWatcher!
+    let streamReader = AntigravityStreamReader()
+    var streamEnabled = true
+    var streamBaselineInitialized = false
+    var streamWindowTitle = ""
+    var streamTurnKey = ""
+    var streamLastRawText = ""
+    var streamSpokenChars = 0
+    var streamLastGrowthAt = Date.distantPast
+    var streamActive = false
+    var streamCompletedSpokenText = ""
+    var streamCompletedAt = Date.distantPast
+
     var currentConversationID = ""
     var currentConversationTitle = ""
     var currentConversationReply = ""
@@ -61,8 +75,9 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             speak_progress=true
             edge_voice=zh-CN-YunxiNeural
             edge_rate=+75%
-            edge_volume=+50%
+            edge_volume=+0%
             edge_timeout_seconds=5.0
+            stream_mode=true
             """
             try? (defaults + "\n").write(to: configURL, atomically: true, encoding: .utf8)
         }
@@ -83,6 +98,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         maxSegmentChars = max(80, Int(settings["max_chars"] ?? "220") ?? 220)
         let includeSubagents = (settings["include_subagents"] ?? "false").lowercased() == "true"
         let speakProgress = (settings["speak_progress"] ?? "true").lowercased() != "false"
+        streamEnabled = (settings["stream_mode"] ?? "true").lowercased() != "false"
 
         watcher = TranscriptWatcher(
             brainDir: defaultBrainDir,
@@ -96,7 +112,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         let ttsEngine: TTSEngine = engineRaw == "edge" ? .edge : .system
         let edgeVoice = (settings["edge_voice"] ?? "zh-CN-YunxiNeural").trimmingCharacters(in: .whitespacesAndNewlines)
         let edgeRate = (settings["edge_rate"] ?? "+75%").trimmingCharacters(in: .whitespacesAndNewlines)
-        let edgeVolume = (settings["edge_volume"] ?? "+50%").trimmingCharacters(in: .whitespacesAndNewlines)
+        let edgeVolume = (settings["edge_volume"] ?? "+0%").trimmingCharacters(in: .whitespacesAndNewlines)
         let edgeTimeout = max(1.0, Double(settings["edge_timeout_seconds"] ?? "5.0") ?? 5.0)
         let edgePython = (settings["edge_python"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -104,7 +120,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             engine: ttsEngine,
             edgeVoice: edgeVoice.isEmpty ? "zh-CN-YunxiNeural" : edgeVoice,
             edgeRate: edgeRate.isEmpty ? "+75%" : edgeRate,
-            edgeVolume: edgeVolume.isEmpty ? "+50%" : edgeVolume,
+            edgeVolume: edgeVolume.isEmpty ? "+0%" : edgeVolume,
             edgeTimeoutSeconds: edgeTimeout,
             edgePythonPath: edgePython,
             systemVoiceQuery: voiceQuery,
@@ -118,6 +134,15 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             self?.updateStateTitle()
         }
 
+        if streamEnabled && !streamReader.isTrusted {
+            let promptMarker = supportDir.appendingPathComponent("ax_prompted_v2")
+            if !FileManager.default.fileExists(atPath: promptMarker.path) {
+                try? Data("1".utf8).write(to: promptMarker)
+                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                AXIsProcessTrustedWithOptions(opts)
+            }
+        }
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "AGY 朗读"
         statusItem.button?.setAccessibilityLabel("Antigravity Monitor 朗读控制")
@@ -129,6 +154,10 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         engineItem.target = self
         engineItem.action = #selector(toggleEngine)
         menu.addItem(engineItem)
+
+        streamItem.target = self
+        streamItem.action = #selector(handleStreamMenuClick)
+        menu.addItem(streamItem)
         menu.addItem(NSMenuItem.separator())
 
         let actions: [(String, Selector)] = [
@@ -250,6 +279,13 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         engineItem.title = speechEngine.currentEngine == .edge
             ? "语音引擎：微软云希（点击切本地）"
             : "语音引擎：本地语音（点击切云希）"
+        if !streamEnabled {
+            streamItem.title = "流式追读：已关闭（点击开启）"
+        } else if streamReader.isTrusted {
+            streamItem.title = "流式追读：已开启（出一句读一句）"
+        } else {
+            streamItem.title = "流式追读：点击开启辅助功能权限"
+        }
         if muted {
             stateItem.title = "已静音"
         } else if paused {
@@ -274,6 +310,8 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             "active_conversation": currentConversationID,
             "active_title": currentConversationTitle,
             "tts_engine": speechEngine.currentEngine.rawValue,
+            "stream_enabled": streamEnabled,
+            "stream_permission": streamReader.isTrusted,
             "paused": paused,
             "muted": muted,
             "queue": speechEngine.remainingCount,
@@ -287,6 +325,114 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func pollLiveStream() {
+        guard streamEnabled, streamReader.isTrusted else { return }
+        guard let snap = streamReader.captureSnapshot() else { return }
+
+        let turnKey = "\(snap.windowTitle)#\(snap.youSaidCount)#\(snap.agentSaidCount)"
+        let sanitized = sanitizeForSpeech(snap.agentText)
+
+        if !streamBaselineInitialized {
+            streamBaselineInitialized = true
+            streamWindowTitle = snap.windowTitle
+            streamTurnKey = turnKey
+            streamLastRawText = snap.agentText
+            streamSpokenChars = sanitized.count
+            streamActive = false
+            log("stream_baseline title=\(snap.windowTitle.prefix(24)) chars=\(sanitized.count)")
+            return
+        }
+
+        if snap.windowTitle != streamWindowTitle {
+            streamWindowTitle = snap.windowTitle
+            streamTurnKey = turnKey
+            streamLastRawText = snap.agentText
+            streamSpokenChars = sanitized.count
+            streamActive = false
+            return
+        }
+
+        if !snap.isAfterLastUser {
+            streamTurnKey = turnKey
+            streamLastRawText = ""
+            streamSpokenChars = 0
+            streamActive = false
+            return
+        }
+
+        if turnKey != streamTurnKey {
+            streamTurnKey = turnKey
+            streamLastRawText = ""
+            streamSpokenChars = 0
+            streamActive = false
+            streamLastGrowthAt = Date()
+        }
+
+        if snap.agentText != streamLastRawText {
+            streamLastRawText = snap.agentText
+            streamLastGrowthAt = Date()
+        }
+
+        if sanitized.count < streamSpokenChars {
+            streamSpokenChars = sanitized.count
+            return
+        }
+
+        guard sanitized.count > streamSpokenChars else { return }
+
+        let startIdx = sanitized.index(sanitized.startIndex, offsetBy: streamSpokenChars)
+        let unspoken = String(sanitized[startIdx...])
+        let (chunks, consumed) = extractStreamableSentences(from: unspoken, clauseFlushThreshold: 60)
+
+        if !chunks.isEmpty {
+            if !muted {
+                if paused {
+                    paused = false
+                    log("auto_resumed_on_stream=true")
+                }
+                if !streamActive {
+                    speechEngine.play(segments: chunks)
+                    streamActive = true
+                } else {
+                    speechEngine.enqueue(segments: chunks)
+                }
+            }
+            streamSpokenChars += consumed
+            streamCompletedSpokenText = String(sanitized.prefix(streamSpokenChars))
+            streamCompletedAt = Date()
+            currentConversationReply = snap.agentText
+            log("stream_enqueued chunks=\(chunks.count) spoken=\(streamSpokenChars)/\(sanitized.count)")
+            return
+        }
+
+        let idleSeconds = Date().timeIntervalSince(streamLastGrowthAt)
+        if idleSeconds >= 0.9 {
+            let tail = unspoken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                if !muted {
+                    if paused {
+                        paused = false
+                    }
+                    if !streamActive {
+                        speechEngine.play(segments: [tail])
+                        streamActive = true
+                    } else {
+                        speechEngine.enqueue(segments: [tail])
+                    }
+                }
+                streamSpokenChars = sanitized.count
+                streamCompletedSpokenText = sanitized
+                streamCompletedAt = Date()
+                currentConversationReply = snap.agentText
+                log("stream_flushed_tail chars=\(tail.count) total=\(sanitized.count)")
+            }
+        }
+    }
+
+    private func normalizedForDedup(_ s: String) -> String {
+        s.filter { !$0.isWhitespace && !$0.isNewline }
+    }
+
     func scan() {
         let started = Date()
         defer {
@@ -294,6 +440,8 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             writeStatus(scanMs: ms)
         }
+
+        pollLiveStream()
 
         refreshActiveConversation()
         let activeID = currentConversationID.isEmpty ? nil : currentConversationID
@@ -313,7 +461,39 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             return
         }
 
+        if latest.isProgress && streamActive && Date().timeIntervalSince(streamLastGrowthAt) < 3.0 {
+            log("skipped_progress_during_stream")
+            return
+        }
+
         let spoken = sanitizeForSpeech(latest.text)
+        if !latest.isProgress && !streamCompletedSpokenText.isEmpty && Date().timeIntervalSince(streamCompletedAt) < 45.0 {
+            let normFull = normalizedForDedup(spoken)
+            let normStreamed = normalizedForDedup(streamCompletedSpokenText)
+            let prefixLen = min(14, min(normFull.count, normStreamed.count))
+            let sameStart = prefixLen >= 4 && String(normFull.prefix(prefixLen)) == String(normStreamed.prefix(prefixLen))
+            if normFull == normStreamed || normStreamed.hasPrefix(normFull) || (sameStart && normFull.count <= normStreamed.count + 4) {
+                log("dedup_stream_done conv=\(latest.conversationID.prefix(8)) chars=\(spoken.count)")
+                streamActive = false
+                return
+            }
+            if sameStart && spoken.count > streamCompletedSpokenText.count {
+                let tailStart = spoken.index(spoken.startIndex, offsetBy: min(streamCompletedSpokenText.count, spoken.count))
+                let tailText = String(spoken[tailStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tailText.isEmpty {
+                    let tailSegs = splitSegments(tailText, maxChars: max(maxSegmentChars, 240), firstMaxChars: 95)
+                    if !tailSegs.isEmpty {
+                        speechEngine.enqueue(segments: tailSegs)
+                        log("dedup_stream_tail conv=\(latest.conversationID.prefix(8)) tail_chars=\(tailText.count)")
+                    }
+                }
+                streamCompletedSpokenText = spoken
+                streamCompletedAt = Date()
+                streamActive = false
+                return
+            }
+        }
+
         let segMax = speechEngine.currentEngine == .edge ? max(maxSegmentChars, 240) : maxSegmentChars
         let firstMax: Int? = speechEngine.currentEngine == .edge ? 95 : nil
         let segments = splitSegments(spoken, maxChars: segMax, firstMaxChars: firstMax)
@@ -325,6 +505,26 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         }
         log("queued_reply conv=\(latest.conversationID.prefix(8)) step=\(latest.stepIndex) progress=\(latest.isProgress) chars=\(spoken.count) segments=\(segments.count)")
         speechEngine.play(segments: segments)
+    }
+
+    @objc func handleStreamMenuClick() {
+        if !streamEnabled {
+            streamEnabled = true
+            streamBaselineInitialized = false
+            updateStateTitle()
+            return
+        }
+        if !streamReader.isTrusted {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            AXIsProcessTrustedWithOptions(opts)
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        } else {
+            streamEnabled = false
+            streamActive = false
+            updateStateTitle()
+        }
     }
 
     @objc func toggleEngine() {
