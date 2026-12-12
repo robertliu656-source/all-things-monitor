@@ -19,28 +19,117 @@ struct EdgeTTSConfig {
     var cacheSubdirName: String = "antigravity-monitor-tts"
 }
 
-func splitSpeechSegments(_ text: String, maxChars: Int = 150, firstMaxChars: Int? = 85) -> [String] {
+private func isASCIIAlphaNumOrDecimal(_ ch: Character) -> Bool {
+    guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+    let v = scalar.value
+    if (48...57).contains(v) || (65...90).contains(v) || (97...122).contains(v) { return true }
+    return ch == "." || ch == "_" || ch == "%"
+}
+
+private func isASCIIDigit(_ ch: Character) -> Bool {
+    guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+    return (48...57).contains(scalar.value)
+}
+
+private func findNaturalSplitIndex(in text: Substring, limit: Int) -> Substring.Index {
+    let endIdx = text.index(text.startIndex, offsetBy: min(limit, text.count))
+    let window = text[..<endIdx]
+    let minSentencePos = max(20, limit / 4)
+    let minClausePos = max(24, limit / 3)
+    let closingPunct: Set<Character> = ["”", "」", "’", "）", ")", "》", "】", "\""]
+
+    func includeTrailingClosing(after idx: Substring.Index) -> Substring.Index {
+        var cur = idx
+        while cur < text.endIndex && closingPunct.contains(text[cur]) {
+            cur = text.index(after: cur)
+        }
+        return cur
+    }
+
+    // 1. Sentence-ending punctuation or newline (never split decimal points like 6.3 / 17.25 or list numbers like 1. )
+    let strongEnds: Set<Character> = ["。", "！", "？", "!", "?", "；", ";", "…", "\n"]
+    var idx = window.endIndex
+    while idx > window.startIndex {
+        idx = window.index(before: idx)
+        let ch = window[idx]
+        var isBoundary = strongEnds.contains(ch)
+        if ch == "." {
+            let prevIsDigit = idx > text.startIndex && isASCIIDigit(text[text.index(before: idx)])
+            let nextIdx = text.index(after: idx)
+            let nextIsSpaceOrEnd = nextIdx == text.endIndex || text[nextIdx].isWhitespace || text[nextIdx] == "\n"
+            isBoundary = !prevIsDigit && nextIsSpaceOrEnd
+        }
+        if isBoundary {
+            let after = includeTrailingClosing(after: text.index(after: idx))
+            if text.distance(from: text.startIndex, to: after) >= minSentencePos {
+                return after
+            }
+        }
+    }
+
+    // 2. Clause-level punctuation (never split commas/colons inside numbers like 1,200 or 14:53)
+    let clauseEnds: Set<Character> = ["，", ",", "、", "：", ":"]
+    idx = window.endIndex
+    while idx > window.startIndex {
+        idx = window.index(before: idx)
+        let ch = window[idx]
+        guard clauseEnds.contains(ch) else { continue }
+        if ch == "," || ch == ":" {
+            let prevIsDigit = idx > text.startIndex && isASCIIDigit(text[text.index(before: idx)])
+            let nextIdx = text.index(after: idx)
+            let nextIsDigit = nextIdx < text.endIndex && isASCIIDigit(text[nextIdx])
+            if prevIsDigit && nextIsDigit { continue }
+        }
+        let after = includeTrailingClosing(after: text.index(after: idx))
+        if text.distance(from: text.startIndex, to: after) >= minClausePos {
+            return after
+        }
+    }
+
+    // 3. Whitespace boundary
+    if let lastSpace = window.lastIndex(where: { $0.isWhitespace }) {
+        let after = text.index(after: lastSpace)
+        if text.distance(from: text.startIndex, to: after) >= minClausePos {
+            return after
+        }
+    }
+
+    // 4. Fallback: avoid tearing an ASCII word or decimal number (e.g., 17.25%) in half
+    if endIdx < text.endIndex && isASCIIAlphaNumOrDecimal(text[endIdx]) {
+        var back = endIdx
+        var steps = 0
+        while back > text.startIndex && steps < 20 && isASCIIAlphaNumOrDecimal(text[text.index(before: back)]) {
+            back = text.index(before: back)
+            steps += 1
+        }
+        if back > text.startIndex && text.distance(from: text.startIndex, to: back) >= minClausePos {
+            return back
+        }
+    }
+    return endIdx
+}
+
+func splitSpeechSegments(_ text: String, maxChars: Int = 240, firstMaxChars: Int? = 95) -> [String] {
     let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleaned.isEmpty else { return [] }
     let firstLimit = max(30, firstMaxChars ?? maxChars)
+    let restLimit = max(40, maxChars)
     guard cleaned.count > firstLimit else { return [cleaned] }
 
-    let delimiters = Set<Character>(["。", "！", "？", "；", ".", "!", "?", "\n"])
     var result = [String]()
-    var current = ""
-
-    for ch in cleaned {
-        current.append(ch)
-        let limit = result.isEmpty ? firstLimit : maxChars
-        let softMin = result.isEmpty ? min(32, limit / 2) : limit / 2
-        if current.count >= limit || (delimiters.contains(ch) && current.count >= softMin) {
-            let piece = current.trimmingCharacters(in: .whitespacesAndNewlines)
+    var remaining = cleaned[...]
+    while !remaining.isEmpty {
+        let limit = result.isEmpty ? firstLimit : restLimit
+        if remaining.count <= limit {
+            let piece = String(remaining).trimmingCharacters(in: .whitespacesAndNewlines)
             if !piece.isEmpty { result.append(piece) }
-            current = ""
+            break
         }
+        let splitIdx = findNaturalSplitIndex(in: remaining, limit: limit)
+        let piece = String(remaining[..<splitIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !piece.isEmpty { result.append(piece) }
+        remaining = remaining[splitIdx...].drop(while: { $0.isWhitespace })
     }
-    let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !tail.isEmpty { result.append(tail) }
     return result
 }
 

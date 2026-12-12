@@ -273,7 +273,7 @@ final class Monitor: NSObject, NSApplicationDelegate {
 
     func speakText(_ text: String) {
         let segs = speechEngine.currentEngine == .edge
-            ? splitSpeechSegments(text, maxChars: 150, firstMaxChars: 85)
+            ? splitSpeechSegments(text, maxChars: 240, firstMaxChars: 95)
             : splitSpeechSegments(text, maxChars: 220, firstMaxChars: nil)
         guard !segs.isEmpty else { return }
         speechEngine.play(segments: segs)

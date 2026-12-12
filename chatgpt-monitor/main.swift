@@ -393,7 +393,7 @@ final class ChatGPTMonitor: NSObject, NSApplicationDelegate {
         let spoken = sanitizeForSpeech(rawText)
         let segments: [String]
         if speechEngine.currentEngine == .edge {
-            segments = splitSpeechSegments(spoken, maxChars: min(maxSegmentChars, 150), firstMaxChars: 85)
+            segments = splitSpeechSegments(spoken, maxChars: max(maxSegmentChars, 240), firstMaxChars: 95)
         } else {
             segments = splitSegments(spoken, maxChars: maxSegmentChars)
         }

@@ -314,8 +314,8 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         }
 
         let spoken = sanitizeForSpeech(latest.text)
-        let segMax = speechEngine.currentEngine == .edge ? min(maxSegmentChars, 150) : maxSegmentChars
-        let firstMax: Int? = speechEngine.currentEngine == .edge ? 85 : nil
+        let segMax = speechEngine.currentEngine == .edge ? max(maxSegmentChars, 240) : maxSegmentChars
+        let firstMax: Int? = speechEngine.currentEngine == .edge ? 95 : nil
         let segments = splitSegments(spoken, maxChars: segMax, firstMaxChars: firstMax)
         guard !segments.isEmpty else { return }
 
@@ -376,8 +376,8 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         muted = false
         paused = false
         let spoken = sanitizeForSpeech(currentConversationReply)
-        let segMax = speechEngine.currentEngine == .edge ? min(maxSegmentChars, 150) : maxSegmentChars
-        let firstMax: Int? = speechEngine.currentEngine == .edge ? 85 : nil
+        let segMax = speechEngine.currentEngine == .edge ? max(maxSegmentChars, 240) : maxSegmentChars
+        let firstMax: Int? = speechEngine.currentEngine == .edge ? 95 : nil
         let segments = splitSegments(spoken, maxChars: segMax, firstMaxChars: firstMax)
         guard !segments.isEmpty else { return }
         log("replay conv=\(currentConversationID.prefix(8)) chars=\(spoken.count)")

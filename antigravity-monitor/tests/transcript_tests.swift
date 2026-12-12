@@ -127,6 +127,18 @@ struct TranscriptTests {
         assertEqual(resolvedConv, "conv-a", "background automation must not hijack active conversation")
         assertEqual(rAuto, [], "background automation reply must not be spoken")
 
+        // 10. 小数点与自然断句测试：6.3、17.25、1,200.50、14:53、版本 0.1.5 绝不能被拆断
+        let decimalText = "今天盘后数据显示，公司季度营收同比增长了 6.3%，每股收益达到 17.25 美元，同时活跃用户数突破 1,200.50 万，会议定于 14:53 开始，软件版本升级到 0.1.5，整体表现超出市场预期。"
+        let decimalSegs = splitSegments(decimalText, maxChars: 95, firstMaxChars: 60)
+        assertEqual(decimalSegs.count >= 2, true, "long decimal text splits into multiple segments")
+        for token in ["6.3%", "17.25", "1,200.50", "14:53", "0.1.5"] {
+            assertEqual(decimalSegs.contains { $0.contains(token) }, true, "token \(token) must remain intact across segments: \(decimalSegs)")
+        }
+        // 无标点长文本也不应撕裂小数 17.25%
+        let noPunct = String(repeating: "测", count: 58) + "17.25%" + String(repeating: "试", count: 40)
+        let noPunctSegs = splitSegments(noPunct, maxChars: 60, firstMaxChars: 60)
+        assertEqual(noPunctSegs.contains { $0.contains("17.25%") }, true, "17.25% must not be torn even without punctuation: \(noPunctSegs)")
+
         print("ALL TRANSCRIPT TESTS PASSED")
     }
 }

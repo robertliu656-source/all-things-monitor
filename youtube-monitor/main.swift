@@ -436,7 +436,7 @@ final class YouTubeMonitor: NSObject, NSApplicationDelegate {
         speechGeneration += 1
         liveQueue.removeAll()
         let segs = speechEngine.currentEngine == .edge
-            ? splitSpeechSegments(cleaned, maxChars: 150, firstMaxChars: 85)
+            ? splitSpeechSegments(cleaned, maxChars: 240, firstMaxChars: 95)
             : [cleaned]
         log("speak reason=\(reason) chars=\(cleaned.count) segments=\(segs.count)")
         speechEngine.play(segments: segs)
