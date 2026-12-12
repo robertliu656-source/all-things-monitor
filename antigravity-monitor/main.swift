@@ -2,7 +2,7 @@ import Cocoa
 import Carbon
 import ApplicationServices
 
-let appVersion = "0.2.1"
+let appVersion = "0.2.2"
 
 final class AntigravityMonitor: NSObject, NSApplicationDelegate {
     var speechEngine: HybridSpeechEngine!
@@ -495,19 +495,10 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
 
         let spoken = sanitizeForSpeech(latest.text)
         if !latest.isProgress && !streamCompletedSpokenText.isEmpty && Date().timeIntervalSince(streamCompletedAt) < 45.0 {
-            let normFull = normalizedForDedup(spoken)
-            let normStreamed = normalizedForDedup(streamCompletedSpokenText)
-            let prefixLen = min(14, min(normFull.count, normStreamed.count))
-            let sameStart = prefixLen >= 4 && String(normFull.prefix(prefixLen)) == String(normStreamed.prefix(prefixLen))
-            if normFull == normStreamed || normStreamed.hasPrefix(normFull) || (sameStart && normFull.count <= normStreamed.count + 4) {
-                log("dedup_stream_done conv=\(latest.conversationID.prefix(8)) chars=\(spoken.count)")
-                streamTurnLocked = true
-                return
-            }
-            if sameStart && spoken.count > streamCompletedSpokenText.count {
-                let tailStart = spoken.index(spoken.startIndex, offsetBy: min(streamCompletedSpokenText.count, spoken.count))
-                let tailText = String(spoken[tailStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !tailText.isEmpty && tcHasSpeakableContent(tailText) {
+            if let tailText = unspokenTailAfterStream(fullText: spoken, streamedText: streamCompletedSpokenText) {
+                if tailText.isEmpty {
+                    log("dedup_stream_done conv=\(latest.conversationID.prefix(8)) chars=\(spoken.count)")
+                } else if tcHasSpeakableContent(tailText) {
                     let tailSegs = splitSegments(tailText, maxChars: max(maxSegmentChars, 240), firstMaxChars: 95)
                     if !tailSegs.isEmpty {
                         speechEngine.enqueue(segments: tailSegs)

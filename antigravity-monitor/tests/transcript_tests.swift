@@ -145,6 +145,13 @@ struct TranscriptTests {
         let stream2 = extractStreamableSentences(from: "第二句价格是 17.25 美元。第三句还在写")
         assertEqual(stream2.chunks, ["第二句价格是 17.25 美元。"], "17.25 stays intact and emits on Chinese period")
 
+        // 12. 去重尾巴测试：DOM 与 Markdown 仅因空行/空格导致总字数不同但结尾一致时，绝不能重复朗读最后一句
+        let domStreamed = "体验馆树林设计方案如下。\n第一部分是入口动线。\n最后一句是整体预算控制在一百万元以内。"
+        let mdFull = "体验馆树林设计方案如下。\n\n   第一部分是入口动线。   \n\n\n最后一句是整体预算控制在一百万元以内。"
+        assertEqual(unspokenTailAfterStream(fullText: mdFull, streamedText: domStreamed), "", "same ending with extra whitespace must not repeat last sentence")
+        let partialStreamed = "体验馆树林设计方案如下。第一部分是入口动线。"
+        assertEqual(unspokenTailAfterStream(fullText: mdFull, streamedText: partialStreamed), "最后一句是整体预算控制在一百万元以内。", "genuinely unspoken tail is extracted accurately")
+
         print("ALL TRANSCRIPT TESTS PASSED")
     }
 }

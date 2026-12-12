@@ -327,6 +327,56 @@ func extractStreamableSentences(from unspoken: String, clauseFlushThreshold: Int
     return (chunks, consumed)
 }
 
+/// 根据内容而非原始字符偏移，计算日志全文相对已流式朗读文本是否还有真正未读的尾巴。
+/// 返回 nil 表示两段文本不相关；返回 "" 表示已全部读完；返回非空字符串表示真正未读的尾部。
+func unspokenTailAfterStream(fullText: String, streamedText: String) -> String? {
+    func stripSpace(_ s: String) -> String {
+        s.filter { !$0.isWhitespace && !$0.isNewline }
+    }
+    let normFull = stripSpace(fullText)
+    let normStreamed = stripSpace(streamedText)
+    guard !normFull.isEmpty, !normStreamed.isEmpty else { return nil }
+
+    let prefixLen = min(14, min(normFull.count, normStreamed.count))
+    guard prefixLen >= 4, String(normFull.prefix(prefixLen)) == String(normStreamed.prefix(prefixLen)) else {
+        return nil
+    }
+
+    if normFull == normStreamed || normStreamed.hasPrefix(normFull) {
+        return ""
+    }
+
+    // 关键：如果流式文本的结尾与全文结尾一致（DOM 与 Markdown 仅因空行/空格/符号导致总字数不同），说明已经全部读完
+    let suffixLen = min(12, min(normFull.count, normStreamed.count))
+    if suffixLen >= 4 && String(normFull.suffix(suffixLen)) == String(normStreamed.suffix(suffixLen)) {
+        return ""
+    }
+
+    // 按内容锚点定位流式结尾在全文中的真实位置，只切出锚点之后的真正未读部分
+    let anchorLen = min(16, normStreamed.count)
+    if anchorLen >= 6 {
+        let anchor = String(normStreamed.suffix(anchorLen))
+        if let range = normFull.range(of: anchor, options: .backwards) {
+            let remainingNormCount = normFull.distance(from: range.upperBound, to: normFull.endIndex)
+            if remainingNormCount <= 4 {
+                return ""
+            }
+            // 将 normFull 中的剩余非空白字符数映射回 fullText 末尾
+            var idx = fullText.endIndex
+            var counted = 0
+            while idx > fullText.startIndex && counted < remainingNormCount {
+                idx = fullText.index(before: idx)
+                if !fullText[idx].isWhitespace && !fullText[idx].isNewline {
+                    counted += 1
+                }
+            }
+            return String(fullText[idx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    return ""
+}
+
 private let isoFormatterStandard: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime]
