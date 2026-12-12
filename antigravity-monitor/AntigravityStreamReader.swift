@@ -130,7 +130,7 @@ final class AntigravityStreamReader {
 
         if listEl == nil {
             let now = ProcessInfo.processInfo.systemUptime
-            if now - lastTreeSearchAt < 1.0 {
+            if now - lastTreeSearchAt < 0.4 {
                 return nil
             }
             lastTreeSearchAt = now

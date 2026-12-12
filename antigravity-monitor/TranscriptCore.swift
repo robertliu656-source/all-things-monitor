@@ -236,6 +236,15 @@ func splitSegments(_ text: String, maxChars: Int = 220, firstMaxChars: Int? = ni
     return result
 }
 
+func tcHasSpeakableContent(_ s: String) -> Bool {
+    for scalar in s.unicodeScalars {
+        if CharacterSet.alphanumerics.contains(scalar) { return true }
+        let v = scalar.value
+        if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) { return true }
+    }
+    return false
+}
+
 /// 从尚未朗读的流式文本尾部提取所有已完成的完整句子（保护小数点、千分位逗号、时间冒号）。
 /// 返回可立刻送去朗读的句子数组，以及消费到的字符数（相对 unspoken 开头）。
 func extractStreamableSentences(from unspoken: String, clauseFlushThreshold: Int = 60) -> (chunks: [String], consumedCount: Int) {
@@ -264,6 +273,14 @@ func extractStreamableSentences(from unspoken: String, clauseFlushThreshold: Int
                 end = unspoken.index(after: end)
             }
             let rawPiece = String(unspoken[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tcHasSpeakableContent(rawPiece) {
+                start = end
+                while start < unspoken.endIndex && unspoken[start].isWhitespace {
+                    start = unspoken.index(after: start)
+                }
+                cur = start
+                continue
+            }
             if rawPiece.count >= 4 || (ch == "\n" && !rawPiece.isEmpty) {
                 chunks.append(rawPiece)
                 start = end

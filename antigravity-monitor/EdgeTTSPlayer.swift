@@ -408,11 +408,23 @@ final class HybridSpeechEngine: NSObject, NSSpeechSynthesizerDelegate, AVAudioPl
         }
     }
 
+private func hasSpeakableContent(_ s: String) -> Bool {
+    for scalar in s.unicodeScalars {
+        if CharacterSet.alphanumerics.contains(scalar) { return true }
+        let v = scalar.value
+        if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) { return true }
+    }
+    return false
+}
+
     func play(segments newSegments: [String]) {
+        let filtered = newSegments
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && hasSpeakableContent($0) }
         stop()
-        guard !newSegments.isEmpty else { return }
+        guard !filtered.isEmpty else { return }
         paused = false
-        segments = newSegments
+        segments = filtered
         currentIndex = 0
         advancePlayback()
     }
@@ -420,7 +432,7 @@ final class HybridSpeechEngine: NSObject, NSSpeechSynthesizerDelegate, AVAudioPl
     func enqueue(segments newSegments: [String]) {
         let filtered = newSegments
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .filter { !$0.isEmpty && hasSpeakableContent($0) }
         guard !filtered.isEmpty else { return }
         if !isSpeaking && segments.isEmpty {
             play(segments: filtered)
