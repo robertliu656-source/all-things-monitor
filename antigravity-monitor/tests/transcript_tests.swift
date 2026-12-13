@@ -164,6 +164,16 @@ struct TranscriptTests {
         let byWinAuto = resolveActiveConversation(annotationsDir: annotations, preferredWindowTitle: "后台定时任...")
         assertEqual(byWinAuto?.conversationID, "conv-auto", "truncated window title matches pbtxt even without last_user_view_time")
 
+        // 14. 多步拼接去重测试（复现 14:06:44Z 与 14:26:33Z）：
+        //     DOM 拼接了同一轮的 step1 + step2，日志分两条到达时，双向都不能重读
+        let step1 = "第一阶段分析已经完成，整体架构方案没有问题，接下来进入第二阶段核查。"
+        let step2 = "第二阶段也全部核实完毕，可以直接开始执行。"
+        let domCombined = step1 + "\n" + step2
+        assertEqual(unspokenTailAfterStream(fullText: step2, streamedText: domCombined), "", "log step2 contained in combined DOM stream must not replay")
+        assertEqual(streamSkipCountFromRecentLogs(liveText: domCombined, recentLogTexts: [step1, step2]), domCombined.count, "combined DOM already spoken by log step1+step2 must skip completely")
+        let partialSkip = streamSkipCountFromRecentLogs(liveText: domCombined, recentLogTexts: [step1])
+        assertEqual(partialSkip > 0 && partialSkip < domCombined.count, true, "DOM with spoken step1 + new step2 must advance past step1 only")
+
         print("ALL TRANSCRIPT TESTS PASSED")
     }
 }

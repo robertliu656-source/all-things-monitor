@@ -2,7 +2,7 @@ import Cocoa
 import Carbon
 import ApplicationServices
 
-let appVersion = "0.2.3"
+let appVersion = "0.2.4"
 
 final class AntigravityMonitor: NSObject, NSApplicationDelegate {
     var speechEngine: HybridSpeechEngine!
@@ -26,8 +26,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
     var streamTurnLocked = false
     var streamCompletedSpokenText = ""
     var streamCompletedAt = Date.distantPast
-    var lastTranscriptSpokenText = ""
-    var lastTranscriptSpokenAt = Date.distantPast
+    var recentTranscriptSpoken = [(text: String, at: Date)]()
 
     var currentConversationID = ""
     var currentConversationTitle = ""
@@ -272,6 +271,8 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             if !switchedFromEmpty {
                 speechEngine.stop()
                 paused = false
+                streamCompletedSpokenText = ""
+                recentTranscriptSpoken.removeAll()
             }
             currentConversationReply = watcher.latestReplyForConversation(active.conversationID)?.text ?? ""
             log("active_changed conv=\(active.conversationID.prefix(8)) title=\(active.title.prefix(24)) has_reply=\(!currentConversationReply.isEmpty)")
@@ -381,17 +382,26 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             return
         }
 
-        // 如果日志通道刚才已经抢先播报了同一条完整回复，直接锁定当前轮次，绝不打断或重读
-        if !streamActive && !lastTranscriptSpokenText.isEmpty && Date().timeIntervalSince(lastTranscriptSpokenAt) < 30.0 {
-            let normLive = normalizedForDedup(sanitized)
-            let normDone = normalizedForDedup(lastTranscriptSpokenText)
-            let prefixLen = min(14, min(normLive.count, normDone.count))
-            if prefixLen >= 4 && String(normLive.prefix(prefixLen)) == String(normDone.prefix(prefixLen)) {
-                streamSpokenChars = sanitized.count
-                streamActive = true
-                streamTurnLocked = true
-                log("stream_skip_already_spoken_by_log chars=\(sanitized.count)")
-                return
+        // 如果日志通道刚才已经抢先播报了同一条或多步回复，跳过已读部分（全部已读则直接锁定当前轮次）
+        let now = Date()
+        recentTranscriptSpoken.removeAll { now.timeIntervalSince($0.at) > 120.0 }
+        if !recentTranscriptSpoken.isEmpty {
+            let skipChars = streamSkipCountFromRecentLogs(
+                liveText: sanitized,
+                recentLogTexts: recentTranscriptSpoken.map { $0.text }
+            )
+            if skipChars > streamSpokenChars {
+                streamSpokenChars = skipChars
+                streamCompletedSpokenText = String(sanitized.prefix(skipChars))
+                streamCompletedAt = now
+                if skipChars >= sanitized.count {
+                    streamActive = true
+                    streamTurnLocked = true
+                    log("stream_skip_already_spoken_by_log chars=\(sanitized.count)")
+                    return
+                } else {
+                    log("stream_advanced_past_log skipped=\(skipChars)/\(sanitized.count)")
+                }
             }
         }
 
@@ -496,7 +506,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         }
 
         let spoken = sanitizeForSpeech(latest.text)
-        if !latest.isProgress && !streamCompletedSpokenText.isEmpty && Date().timeIntervalSince(streamCompletedAt) < 45.0 {
+        if !latest.isProgress && !streamCompletedSpokenText.isEmpty && Date().timeIntervalSince(streamCompletedAt) < 120.0 {
             if let tailText = unspokenTailAfterStream(fullText: spoken, streamedText: streamCompletedSpokenText) {
                 if tailText.isEmpty {
                     log("dedup_stream_done conv=\(latest.conversationID.prefix(8)) chars=\(spoken.count)")
@@ -507,9 +517,15 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
                         log("dedup_stream_tail conv=\(latest.conversationID.prefix(8)) tail_chars=\(tailText.count)")
                     }
                 }
-                streamCompletedSpokenText = spoken
+                if spoken.count >= streamCompletedSpokenText.count {
+                    streamCompletedSpokenText = spoken
+                }
                 streamCompletedAt = Date()
                 streamTurnLocked = true
+                recentTranscriptSpoken.append((text: spoken, at: Date()))
+                if recentTranscriptSpoken.count > 10 {
+                    recentTranscriptSpoken.removeFirst(recentTranscriptSpoken.count - 10)
+                }
                 return
             }
         }
@@ -524,8 +540,10 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             log("auto_resumed_on_new_reply=true")
         }
         if !latest.isProgress {
-            lastTranscriptSpokenText = spoken
-            lastTranscriptSpokenAt = Date()
+            recentTranscriptSpoken.append((text: spoken, at: Date()))
+            if recentTranscriptSpoken.count > 10 {
+                recentTranscriptSpoken.removeFirst(recentTranscriptSpoken.count - 10)
+            }
         }
         log("queued_reply conv=\(latest.conversationID.prefix(8)) step=\(latest.stepIndex) progress=\(latest.isProgress) chars=\(spoken.count) segments=\(segments.count)")
         speechEngine.play(segments: segments)

@@ -405,31 +405,46 @@ func unspokenTailAfterStream(fullText: String, streamedText: String) -> String? 
     let normStreamed = stripSpace(streamedText)
     guard !normFull.isEmpty, !normStreamed.isEmpty else { return nil }
 
-    let prefixLen = min(14, min(normFull.count, normStreamed.count))
-    guard prefixLen >= 4, String(normFull.prefix(prefixLen)) == String(normStreamed.prefix(prefixLen)) else {
-        return nil
-    }
-
-    if normFull == normStreamed || normStreamed.hasPrefix(normFull) {
+    // 情况 1：日志全文完全包含在流式已读文本中（常见于同一轮多步回复拼接在 DOM 中）
+    if normFull == normStreamed || normStreamed.hasPrefix(normFull) || normStreamed.contains(normFull) {
         return ""
     }
 
-    // 关键：如果流式文本的结尾与全文结尾一致（DOM 与 Markdown 仅因空行/空格/符号导致总字数不同），说明已经全部读完
+    // 情况 2：流式文本与日志全文结尾一致（DOM 与 Markdown 仅因空行/符号或前置步骤不同导致长度有差异）
     let suffixLen = min(12, min(normFull.count, normStreamed.count))
-    if suffixLen >= 4 && String(normFull.suffix(suffixLen)) == String(normStreamed.suffix(suffixLen)) {
+    if suffixLen >= 6 && String(normFull.suffix(suffixLen)) == String(normStreamed.suffix(suffixLen)) {
+        return ""
+    }
+
+    // 情况 3：定位 fullText 开头在 streamedText 中的位置（兼容前缀一致，或 streamedText 前面拼了同轮上一步）
+    let prefixLen = min(14, min(normFull.count, normStreamed.count))
+    let alignedStreamed: String
+    if prefixLen >= 4, String(normFull.prefix(prefixLen)) == String(normStreamed.prefix(prefixLen)) {
+        alignedStreamed = normStreamed
+    } else if prefixLen >= 8, let startRange = normStreamed.range(of: String(normFull.prefix(prefixLen))) {
+        alignedStreamed = String(normStreamed[startRange.lowerBound...])
+    } else {
+        return nil
+    }
+
+    if alignedStreamed == normFull || alignedStreamed.hasPrefix(normFull) {
+        return ""
+    }
+
+    let alignedSuffixLen = min(12, min(normFull.count, alignedStreamed.count))
+    if alignedSuffixLen >= 4 && String(normFull.suffix(alignedSuffixLen)) == String(alignedStreamed.suffix(alignedSuffixLen)) {
         return ""
     }
 
     // 按内容锚点定位流式结尾在全文中的真实位置，只切出锚点之后的真正未读部分
-    let anchorLen = min(16, normStreamed.count)
+    let anchorLen = min(16, alignedStreamed.count)
     if anchorLen >= 6 {
-        let anchor = String(normStreamed.suffix(anchorLen))
+        let anchor = String(alignedStreamed.suffix(anchorLen))
         if let range = normFull.range(of: anchor, options: .backwards) {
             let remainingNormCount = normFull.distance(from: range.upperBound, to: normFull.endIndex)
             if remainingNormCount <= 4 {
                 return ""
             }
-            // 将 normFull 中的剩余非空白字符数映射回 fullText 末尾
             var idx = fullText.endIndex
             var counted = 0
             while idx > fullText.startIndex && counted < remainingNormCount {
@@ -443,6 +458,64 @@ func unspokenTailAfterStream(fullText: String, streamedText: String) -> String? 
     }
 
     return ""
+}
+
+/// 检查流式 DOM 文本是否已经全部或部分被日志通道朗读过（兼容同一轮多步回复拼接在 DOM 中）。
+/// 返回应当跳过的字符数（相对 liveText 开头）；0 表示未命中。
+func streamSkipCountFromRecentLogs(liveText: String, recentLogTexts: [String]) -> Int {
+    func stripSpace(_ s: String) -> String {
+        s.filter { !$0.isWhitespace && !$0.isNewline }
+    }
+    let normLive = stripSpace(liveText)
+    guard !normLive.isEmpty else { return 0 }
+
+    var maxMatchedNormEnd = 0
+    for logText in recentLogTexts {
+        let normLog = stripSpace(logText)
+        guard !normLog.isEmpty else { continue }
+
+        // 1. DOM 完整等于、被包含于、或以该日志结尾（说明直到 DOM 末尾都已经被日志读完）
+        if normLive == normLog || normLog.contains(normLive) || normLive.hasSuffix(normLog) {
+            return liveText.count
+        }
+        let suffixLen = min(12, min(normLive.count, normLog.count))
+        if suffixLen >= 6 && String(normLive.suffix(suffixLen)) == String(normLog.suffix(suffixLen)) {
+            return liveText.count
+        }
+
+        // 2. DOM 开头已经包含该日志（例如日志读完 step A，DOM 现在是 step A + step B），跳过已读的 step A
+        let prefixLen = min(14, min(normLive.count, normLog.count))
+        if prefixLen >= 6 && String(normLive.prefix(prefixLen)) == String(normLog.prefix(prefixLen)) {
+            if normLive.count <= normLog.count + 6 {
+                return liveText.count
+            }
+            maxMatchedNormEnd = max(maxMatchedNormEnd, normLog.count)
+        } else if normLog.count >= 12, let range = normLive.range(of: normLog, options: .backwards) {
+            let endPos = normLive.distance(from: normLive.startIndex, to: range.upperBound)
+            if normLive.count - endPos <= 4 {
+                return liveText.count
+            }
+            maxMatchedNormEnd = max(maxMatchedNormEnd, endPos)
+        }
+    }
+
+    guard maxMatchedNormEnd > 0 else { return 0 }
+    if maxMatchedNormEnd >= normLive.count - 4 {
+        return liveText.count
+    }
+
+    // 将 normLive 中的字符位置映射回 liveText 的字符偏移
+    var idx = liveText.startIndex
+    var nonSpaceCount = 0
+    var rawCount = 0
+    while idx < liveText.endIndex && nonSpaceCount < maxMatchedNormEnd {
+        if !liveText[idx].isWhitespace && !liveText[idx].isNewline {
+            nonSpaceCount += 1
+        }
+        idx = liveText.index(after: idx)
+        rawCount += 1
+    }
+    return rawCount
 }
 
 private let isoFormatterStandard: ISO8601DateFormatter = {
