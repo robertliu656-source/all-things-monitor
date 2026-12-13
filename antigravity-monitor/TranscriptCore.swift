@@ -70,9 +70,51 @@ func parseAnnotation(_ content: String, conversationID: String, fallbackViewedAt
     )
 }
 
+/// 计算 Antigravity 窗口标题与对话标题的匹配度（0 表示不匹配，数值越大越精确）。
+func windowTitleMatchScore(windowTitle: String, conversationTitle: String) -> Int {
+    let win = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    let conv = conversationTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !win.isEmpty, !conv.isEmpty else { return 0 }
+
+    if win == conv {
+        return 1000 + conv.count
+    }
+    if win.hasPrefix(conv + " - ") || win.hasPrefix(conv + " — ") || win.hasPrefix(conv + " – ") {
+        return 900 + conv.count
+    }
+
+    func stripEllipsis(_ s: String) -> String? {
+        if s.hasSuffix("...") {
+            return String(s.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if s.hasSuffix("…") {
+            return String(s.dropLast(1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
+    if let stripped = stripEllipsis(win), stripped.count >= 4, conv.hasPrefix(stripped) {
+        return 700 + stripped.count
+    }
+
+    for sep in [" - ", " — ", " – "] {
+        if let range = win.range(of: sep) {
+            let head = String(win[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if head == conv {
+                return 950 + conv.count
+            }
+            if let stripped = stripEllipsis(head), stripped.count >= 4, conv.hasPrefix(stripped) {
+                return 650 + stripped.count
+            }
+        }
+    }
+    return 0
+}
+
 func resolveActiveConversation(
     annotationsDir: URL,
-    extraActivity: [String: TimeInterval] = [:]
+    extraActivity: [String: TimeInterval] = [:],
+    preferredWindowTitle: String? = nil
 ) -> ActiveConversation? {
     let fm = FileManager.default
     let files = (try? fm.contentsOfDirectory(
@@ -82,27 +124,53 @@ func resolveActiveConversation(
     )) ?? []
 
     var seen = Set<String>()
-    var best: ActiveConversation?
+    var bestByTime: ActiveConversation?
+    var bestByWindow: (score: Int, conv: ActiveConversation)?
+    let trimmedWindow = preferredWindowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
     for file in files where file.pathExtension == "pbtxt" {
         guard let content = try? String(contentsOf: file, encoding: .utf8) else { continue }
         let convID = file.deletingPathExtension().lastPathComponent
         seen.insert(convID)
-        guard let parsed = parseAnnotation(content, conversationID: convID, fallbackViewedAt: extraActivity[convID]) else { continue }
-        if best == nil || parsed.viewedAt > best!.viewedAt {
-            best = parsed
+        let parsed = parseAnnotation(content, conversationID: convID, fallbackViewedAt: extraActivity[convID])
+        if let parsed {
+            if bestByTime == nil || parsed.viewedAt > bestByTime!.viewedAt {
+                bestByTime = parsed
+            }
+        }
+
+        if !trimmedWindow.isEmpty {
+            let candidate = parsed ?? parseAnnotation(content, conversationID: convID, fallbackViewedAt: 0)
+            if let candidate {
+                let score = windowTitleMatchScore(windowTitle: trimmedWindow, conversationTitle: candidate.title)
+                if score > 0 {
+                    if let cur = bestByWindow {
+                        if score > cur.score || (score == cur.score && candidate.viewedAt > cur.conv.viewedAt) {
+                            bestByWindow = (score, candidate)
+                        }
+                    } else {
+                        bestByWindow = (score, candidate)
+                    }
+                }
+            }
         }
     }
+
+    if let matched = bestByWindow {
+        return matched.conv
+    }
+
     for (convID, ts) in extraActivity where !seen.contains(convID) {
         let candidate = ActiveConversation(
             conversationID: convID,
             title: String(convID.prefix(8)),
             viewedAt: ts
         )
-        if best == nil || candidate.viewedAt > best!.viewedAt {
-            best = candidate
+        if bestByTime == nil || candidate.viewedAt > bestByTime!.viewedAt {
+            bestByTime = candidate
         }
     }
-    return best
+    return bestByTime
 }
 
 /// 轻度清洗朗读文本：去掉常见 Markdown 装饰符，保留完整语义；不影响复制原文。

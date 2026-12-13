@@ -152,6 +152,18 @@ struct TranscriptTests {
         let partialStreamed = "体验馆树林设计方案如下。第一部分是入口动线。"
         assertEqual(unspokenTailAfterStream(fullText: mdFull, streamedText: partialStreamed), "最后一句是整体预算控制在一百万元以内。", "genuinely unspoken tail is extracted accurately")
 
+        // 13. 窗口标题优先识别活跃对话测试：即使多个对话 last_user_view_time 相同或滞后，按当前窗口标题也必须精准命中
+        try! #"title:"对话A"  last_user_view_time:{seconds:5000  nanos:123000000}"#
+            .write(to: annotations.appendingPathComponent("conv-a.pbtxt"), atomically: true, encoding: .utf8)
+        try! #"title:"对话B"  last_user_view_time:{seconds:5000  nanos:123000000}"#
+            .write(to: annotations.appendingPathComponent("conv-b.pbtxt"), atomically: true, encoding: .utf8)
+        let byWinA = resolveActiveConversation(annotationsDir: annotations, preferredWindowTitle: "对话A - Outside of ...")
+        assertEqual(byWinA?.conversationID, "conv-a", "window title picks conv-a on tied timestamp")
+        let byWinB = resolveActiveConversation(annotationsDir: annotations, preferredWindowTitle: "对话B - Out...")
+        assertEqual(byWinB?.conversationID, "conv-b", "window title picks conv-b on tied timestamp")
+        let byWinAuto = resolveActiveConversation(annotationsDir: annotations, preferredWindowTitle: "后台定时任...")
+        assertEqual(byWinAuto?.conversationID, "conv-auto", "truncated window title matches pbtxt even without last_user_view_time")
+
         print("ALL TRANSCRIPT TESTS PASSED")
     }
 }

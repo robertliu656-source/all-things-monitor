@@ -12,6 +12,7 @@ struct LiveStreamSnapshot {
 final class AntigravityStreamReader {
     private var cachedPID: pid_t = 0
     private var cachedMessageList: AXUIElement?
+    private var cachedWindowTitle: String = ""
     private var lastTreeSearchAt: TimeInterval = 0
 
     var isTrusted: Bool {
@@ -20,8 +21,35 @@ final class AntigravityStreamReader {
 
     func resetCache() {
         cachedMessageList = nil
+        cachedWindowTitle = ""
         cachedPID = 0
         lastTreeSearchAt = 0
+    }
+
+    private func activeWindow(for axApp: AXUIElement) -> (mainWin: AXUIElement, allWindows: [AXUIElement])? {
+        let allWindows = (getAttr(axApp, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        if let focused = getAttr(axApp, kAXFocusedWindowAttribute) {
+            return (focused as! AXUIElement, allWindows)
+        }
+        if let main = getAttr(axApp, kAXMainWindowAttribute) {
+            return (main as! AXUIElement, allWindows)
+        }
+        guard let first = allWindows.first else { return nil }
+        return (first, allWindows)
+    }
+
+    /// 轻量读取当前聚焦的 Antigravity 窗口标题（不遍历 AX 树），用于准确识别用户当前所在的对话。
+    func focusedWindowTitle() -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first else {
+            return nil
+        }
+        let pid = app.processIdentifier
+        let axApp = AXUIElementCreateApplication(pid)
+        guard let (mainWin, _) = activeWindow(for: axApp) else { return nil }
+        let title = (getAttr(mainWin, kAXTitleAttribute) as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? nil : title
     }
 
     private func getAttr(_ el: AXUIElement, _ name: String) -> AnyObject? {
@@ -113,12 +141,16 @@ final class AntigravityStreamReader {
             cachedMessageList = nil
         }
 
-        guard let windows = getAttr(axApp, kAXWindowsAttribute) as? [AXUIElement],
-              let mainWin = windows.first else {
+        guard let (mainWin, windows) = activeWindow(for: axApp) else {
             return nil
         }
         let windowTitle = (getAttr(mainWin, kAXTitleAttribute) as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !cachedWindowTitle.isEmpty && windowTitle != cachedWindowTitle {
+            cachedMessageList = nil
+        }
+        cachedWindowTitle = windowTitle
 
         var listEl = cachedMessageList
         if let existing = listEl {
@@ -134,7 +166,11 @@ final class AntigravityStreamReader {
                 return nil
             }
             lastTreeSearchAt = now
-            for w in windows {
+            var searchOrder = [mainWin]
+            for w in windows where !CFEqual(w, mainWin) {
+                searchOrder.append(w)
+            }
+            for w in searchOrder {
                 if let found = findMessageList(in: w) {
                     listEl = found
                     cachedMessageList = found

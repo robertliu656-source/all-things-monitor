@@ -2,7 +2,7 @@ import Cocoa
 import Carbon
 import ApplicationServices
 
-let appVersion = "0.2.2"
+let appVersion = "0.2.3"
 
 final class AntigravityMonitor: NSObject, NSApplicationDelegate {
     var speechEngine: HybridSpeechEngine!
@@ -255,11 +255,13 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         return false
     }
 
-    func refreshActiveConversation(extraActivity: [String: TimeInterval]? = nil) {
+    func refreshActiveConversation(extraActivity: [String: TimeInterval]? = nil, preferredWindowTitle: String? = nil) {
         let activity = extraActivity ?? watcher?.lastInteractiveInputAt ?? [:]
+        let winTitle = preferredWindowTitle ?? (streamReader.isTrusted ? streamReader.focusedWindowTitle() : nil)
         guard let active = resolveActiveConversation(
             annotationsDir: defaultAnnotationsDir,
-            extraActivity: activity
+            extraActivity: activity,
+            preferredWindowTitle: winTitle
         ) else {
             return
         }
@@ -272,7 +274,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
                 paused = false
             }
             currentConversationReply = watcher.latestReplyForConversation(active.conversationID)?.text ?? ""
-            log("active_changed conv=\(active.conversationID.prefix(8)) has_reply=\(!currentConversationReply.isEmpty)")
+            log("active_changed conv=\(active.conversationID.prefix(8)) title=\(active.title.prefix(24)) has_reply=\(!currentConversationReply.isEmpty)")
         } else if active.title != currentConversationTitle {
             currentConversationTitle = active.title
         }
@@ -587,36 +589,61 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         log("muted=\(muted)")
     }
 
-    @objc func replayLatest() {
-        refreshActiveConversation()
+    private func resolveCurrentReplyText() -> (text: String, source: String) {
+        let winTitle = streamReader.isTrusted ? streamReader.focusedWindowTitle() : nil
+        refreshActiveConversation(preferredWindowTitle: winTitle)
+
+        let windowMatchedCurrent = winTitle.map {
+            windowTitleMatchScore(windowTitle: $0, conversationTitle: currentConversationTitle) > 0
+        } ?? false
+
         if !currentConversationID.isEmpty,
            let fresh = watcher.latestReplyForConversation(currentConversationID)?.text,
            !fresh.isEmpty {
             currentConversationReply = fresh
         }
-        guard !currentConversationReply.isEmpty else { return }
+
+        // 如果当前窗口标题明确指向某个已识别对话，优先返回该对话的正式回复；
+        // 如果窗口标题未匹配到任何已存档对话（例如新建未命名对话），则优先读取当前屏幕上的最新回复，避免错播其他对话。
+        if !windowMatchedCurrent, streamReader.isTrusted,
+           let snap = streamReader.captureSnapshot(),
+           snap.isAfterLastUser, !snap.agentText.isEmpty {
+            return (snap.agentText, "screen")
+        }
+
+        if !currentConversationReply.isEmpty {
+            return (currentConversationReply, "transcript")
+        }
+
+        if streamReader.isTrusted,
+           let snap = streamReader.captureSnapshot(),
+           !snap.agentText.isEmpty {
+            return (snap.agentText, "screen_fallback")
+        }
+
+        return ("", "none")
+    }
+
+    @objc func replayLatest() {
+        let (replyText, source) = resolveCurrentReplyText()
+        guard !replyText.isEmpty else { return }
         muted = false
         paused = false
-        let spoken = sanitizeForSpeech(currentConversationReply)
+        let spoken = sanitizeForSpeech(replyText)
         let segMax = speechEngine.currentEngine == .edge ? max(maxSegmentChars, 240) : maxSegmentChars
         let firstMax: Int? = speechEngine.currentEngine == .edge ? 95 : nil
         let segments = splitSegments(spoken, maxChars: segMax, firstMaxChars: firstMax)
         guard !segments.isEmpty else { return }
-        log("replay conv=\(currentConversationID.prefix(8)) chars=\(spoken.count)")
+        log("replay conv=\(currentConversationID.prefix(8)) source=\(source) chars=\(spoken.count)")
         speechEngine.play(segments: segments)
     }
 
     @objc func copyLatest() {
-        refreshActiveConversation()
-        if !currentConversationID.isEmpty,
-           let fresh = watcher.latestReplyForConversation(currentConversationID)?.text,
-           !fresh.isEmpty {
-            currentConversationReply = fresh
-        }
-        guard !currentConversationReply.isEmpty else { return }
+        let (replyText, source) = resolveCurrentReplyText()
+        guard !replyText.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(currentConversationReply, forType: .string)
-        log("copied conv=\(currentConversationID.prefix(8)) chars=\(currentConversationReply.count)")
+        NSPasteboard.general.setString(replyText, forType: .string)
+        log("copied conv=\(currentConversationID.prefix(8)) source=\(source) chars=\(replyText.count)")
     }
 
     @objc func skipCurrent() {
