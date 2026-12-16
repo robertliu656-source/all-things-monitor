@@ -11,11 +11,12 @@ struct EdgeTTSConfig {
     var edgeVoice: String = "zh-CN-YunxiNeural"
     var edgeRate: String = "+75%"
     var edgeVolume: String = "+0%"
-    var edgeTimeoutSeconds: TimeInterval = 5.0
+    var edgeTimeoutSeconds: TimeInterval = 3.0
     var edgePythonPath: String = ""
     var systemVoiceQuery: String = "system"
     var systemWPM: Float = 700
     var volume: Float = 1.0
+    var systemVolume: Float? = nil
     var cacheSubdirName: String = "antigravity-monitor-tts"
 }
 
@@ -211,7 +212,7 @@ final class HybridSpeechEngine: NSObject, NSSpeechSynthesizerDelegate, AVAudioPl
             }
         }
         synth.rate = config.systemWPM
-        synth.volume = config.volume
+        synth.volume = config.systemVolume ?? config.volume
         synth.delegate = self
     }
 

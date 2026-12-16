@@ -2,7 +2,7 @@ import Cocoa
 import Carbon
 import ApplicationServices
 
-let appVersion = "0.2.4"
+let appVersion = "0.2.5"
 
 final class AntigravityMonitor: NSObject, NSApplicationDelegate {
     var speechEngine: HybridSpeechEngine!
@@ -70,6 +70,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             voice=system
             wpm=700
             volume=1.0
+            system_volume=0.8
             poll_seconds=0.3
             recent_files=16
             max_chars=220
@@ -78,7 +79,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             edge_voice=zh-CN-YunxiNeural
             edge_rate=+75%
             edge_volume=+0%
-            edge_timeout_seconds=5.0
+            edge_timeout_seconds=3.0
             stream_mode=true
             """
             try? (defaults + "\n").write(to: configURL, atomically: true, encoding: .utf8)
@@ -115,8 +116,10 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         let edgeVoice = (settings["edge_voice"] ?? "zh-CN-YunxiNeural").trimmingCharacters(in: .whitespacesAndNewlines)
         let edgeRate = (settings["edge_rate"] ?? "+75%").trimmingCharacters(in: .whitespacesAndNewlines)
         let edgeVolume = (settings["edge_volume"] ?? "+0%").trimmingCharacters(in: .whitespacesAndNewlines)
-        let edgeTimeout = max(1.0, Double(settings["edge_timeout_seconds"] ?? "5.0") ?? 5.0)
+        let edgeTimeout = max(1.0, Double(settings["edge_timeout_seconds"] ?? "3.0") ?? 3.0)
         let edgePython = (settings["edge_python"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseVolume = Float(settings["volume"] ?? "1.0") ?? 1.0
+        let systemVolume = Float(settings["system_volume"] ?? "") ?? (baseVolume * 0.8)
 
         let ttsConfig = EdgeTTSConfig(
             engine: ttsEngine,
@@ -127,7 +130,8 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             edgePythonPath: edgePython,
             systemVoiceQuery: voiceQuery,
             systemWPM: Float(settings["wpm"] ?? "700") ?? 700,
-            volume: Float(settings["volume"] ?? "1.0") ?? 1.0
+            volume: baseVolume,
+            systemVolume: systemVolume
         )
         speechEngine = HybridSpeechEngine(config: ttsConfig) { [weak self] msg in
             self?.log(msg)
@@ -184,7 +188,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             self?.scan()
         }
         RunLoop.main.add(timer!, forMode: .common)
-        log("started version=\(appVersion) engine=\(ttsEngine.rawValue) edge_voice=\(ttsConfig.edgeVoice) edge_rate=\(ttsConfig.edgeRate) edge_volume=\(ttsConfig.edgeVolume) edge_timeout=\(ttsConfig.edgeTimeoutSeconds) fallback_voice=\(voiceQuery) poll=\(pollSeconds) recent=\(recentFiles)")
+        log("started version=\(appVersion) engine=\(ttsEngine.rawValue) edge_voice=\(ttsConfig.edgeVoice) edge_rate=\(ttsConfig.edgeRate) edge_volume=\(ttsConfig.edgeVolume) edge_timeout=\(ttsConfig.edgeTimeoutSeconds) fallback_voice=\(voiceQuery) system_volume=\(systemVolume) poll=\(pollSeconds) recent=\(recentFiles)")
         scan()
     }
 
