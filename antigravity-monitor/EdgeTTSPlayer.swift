@@ -17,6 +17,7 @@ struct EdgeTTSConfig {
     var systemWPM: Float = 700
     var volume: Float = 1.0
     var systemVolume: Float? = nil
+    var hybridFastStart: Bool = false
     var cacheSubdirName: String = "antigravity-monitor-tts"
 }
 
@@ -563,10 +564,27 @@ private func hasSpeakableContent(_ s: String) -> Bool {
             return
         }
 
-        // Prefetch current and next segment
+        // 接力极速起播：第 0 段若尚未缓存云希音频，立刻用本地语音零延迟开口，
+        // 同时后台并行预取第 1、2 段云希音频，从第 2 段起无缝接力到云希。
+        if config.hybridFastStart && currentIndex == 0 && readyFiles[currentIndex] == nil {
+            if currentIndex + 1 < segments.count {
+                requestEdgeSynthesis(index: currentIndex + 1)
+            }
+            if currentIndex + 2 < segments.count {
+                requestEdgeSynthesis(index: currentIndex + 2)
+            }
+            logger("system_fast_start index=0 chars=\(segments[0].count)")
+            speakWithSystem(index: 0, isFallback: true)
+            return
+        }
+
+        // Prefetch current and next segments
         requestEdgeSynthesis(index: currentIndex)
         if currentIndex + 1 < segments.count {
             requestEdgeSynthesis(index: currentIndex + 1)
+        }
+        if currentIndex + 2 < segments.count {
+            requestEdgeSynthesis(index: currentIndex + 2)
         }
 
         if let readyURL = readyFiles.removeValue(forKey: currentIndex) {

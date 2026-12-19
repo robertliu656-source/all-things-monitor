@@ -2,7 +2,7 @@ import Cocoa
 import Carbon
 import ApplicationServices
 
-let appVersion = "0.2.6"
+let appVersion = "0.2.7"
 
 final class AntigravityMonitor: NSObject, NSApplicationDelegate {
     var speechEngine: HybridSpeechEngine!
@@ -80,6 +80,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             edge_rate=+75%
             edge_volume=+0%
             edge_timeout_seconds=3.0
+            hybrid_fast_start=true
             stream_mode=true
             """
             try? (defaults + "\n").write(to: configURL, atomically: true, encoding: .utf8)
@@ -120,6 +121,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
         let edgePython = (settings["edge_python"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let baseVolume = Float(settings["volume"] ?? "1.0") ?? 1.0
         let systemVolume = Float(settings["system_volume"] ?? "") ?? (baseVolume * 0.8)
+        let hybridFastStart = (settings["hybrid_fast_start"] ?? "true").lowercased() != "false"
 
         let ttsConfig = EdgeTTSConfig(
             engine: ttsEngine,
@@ -131,7 +133,8 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             systemVoiceQuery: voiceQuery,
             systemWPM: Float(settings["wpm"] ?? "700") ?? 700,
             volume: baseVolume,
-            systemVolume: systemVolume
+            systemVolume: systemVolume,
+            hybridFastStart: hybridFastStart
         )
         speechEngine = HybridSpeechEngine(config: ttsConfig) { [weak self] msg in
             self?.log(msg)
@@ -188,7 +191,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             self?.scan()
         }
         RunLoop.main.add(timer!, forMode: .common)
-        log("started version=\(appVersion) engine=\(ttsEngine.rawValue) edge_voice=\(ttsConfig.edgeVoice) edge_rate=\(ttsConfig.edgeRate) edge_volume=\(ttsConfig.edgeVolume) edge_timeout=\(ttsConfig.edgeTimeoutSeconds) fallback_voice=\(voiceQuery) system_volume=\(systemVolume) poll=\(pollSeconds) recent=\(recentFiles)")
+        log("started version=\(appVersion) engine=\(ttsEngine.rawValue) edge_voice=\(ttsConfig.edgeVoice) edge_rate=\(ttsConfig.edgeRate) edge_volume=\(ttsConfig.edgeVolume) edge_timeout=\(ttsConfig.edgeTimeoutSeconds) hybrid_fast_start=\(hybridFastStart) fallback_voice=\(voiceQuery) system_volume=\(systemVolume) poll=\(pollSeconds) recent=\(recentFiles)")
         scan()
     }
 
