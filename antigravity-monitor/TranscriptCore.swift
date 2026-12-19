@@ -718,6 +718,33 @@ final class TranscriptWatcher {
         }
     }
 
+    /// 当用户切换到某个此前未进入监控游标的对话（例如超过 recentLimit 的旧对话）时，
+    /// 直接将其现有历史内容推进到文件末尾作为基线，避免切换瞬间误把最后一条历史回复当作“新回复”自动朗读。
+    func seedCursorIfMissing(for conversationID: String) {
+        guard initialized, cursors[conversationID] == nil else { return }
+        let url = transcriptURL(for: conversationID)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        var cursor = FileCursor()
+        let lines = readLines(from: url, cursor: &cursor)
+        if let first = lines.first {
+            cursor.isUserConversation = isUserConversationFirstLine(first)
+        }
+        cursors[conversationID] = cursor
+        if includeSubagents || cursor.isUserConversation == true {
+            for line in lines {
+                if let input = parseUserInputEvent(line: line), input.stepIndex > 0 {
+                    let prev = lastInteractiveInputAt[conversationID] ?? 0
+                    if input.timestamp > prev {
+                        lastInteractiveInputAt[conversationID] = input.timestamp
+                    }
+                }
+                if let reply = parseModelReply(line: line, conversationID: conversationID, includeProgress: includeProgress) {
+                    deliveredKeys.insert("\(reply.conversationID):\(reply.stepIndex):\(digest(reply.text))")
+                }
+            }
+        }
+    }
+
     private func bootstrap(activeConversationID: String?) {
         let files = discoverTranscriptFiles(alwaysInclude: activeConversationID)
         for (convID, url, _) in files {
@@ -759,7 +786,8 @@ final class TranscriptWatcher {
         let files = discoverTranscriptFiles(alwaysInclude: activeConversationID)
         var newlyParsed = [TranscriptReply]()
 
-        for (convID, url, _) in files {
+        for (convID, url, mtime) in files {
+            let isNewFile = cursors[convID] == nil
             var cursor = cursors[convID] ?? FileCursor()
             let lines = readLines(from: url, cursor: &cursor)
             if cursor.isUserConversation == nil, let first = lines.first {
@@ -771,6 +799,10 @@ final class TranscriptWatcher {
                 continue
             }
 
+            // 如果是启动后首次发现的旧对话（例如超过 recentLimit，或用户切换过去时才被纳入扫描），
+            // 且文件最后修改时间已经超过 3 秒前，直接将其历史消息当作基线跳过，避免切过去瞬间自动朗读旧的最后一条。
+            let skipAsHistoricalBaseline = isNewFile && Date().timeIntervalSince(mtime) > 3.0
+
             for line in lines {
                 if let input = parseUserInputEvent(line: line), input.stepIndex > 0 {
                     let prev = lastInteractiveInputAt[convID] ?? 0
@@ -780,7 +812,7 @@ final class TranscriptWatcher {
                 }
                 guard let reply = parseModelReply(line: line, conversationID: convID, includeProgress: includeProgress) else { continue }
                 let key = "\(reply.conversationID):\(reply.stepIndex):\(digest(reply.text))"
-                if deliveredKeys.insert(key).inserted {
+                if deliveredKeys.insert(key).inserted && !skipAsHistoricalBaseline {
                     newlyParsed.append(reply)
                 }
             }

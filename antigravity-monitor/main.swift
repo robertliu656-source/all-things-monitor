@@ -2,7 +2,7 @@ import Cocoa
 import Carbon
 import ApplicationServices
 
-let appVersion = "0.2.5"
+let appVersion = "0.2.6"
 
 final class AntigravityMonitor: NSObject, NSApplicationDelegate {
     var speechEngine: HybridSpeechEngine!
@@ -272,6 +272,7 @@ final class AntigravityMonitor: NSObject, NSApplicationDelegate {
             let switchedFromEmpty = currentConversationID.isEmpty
             currentConversationID = active.conversationID
             currentConversationTitle = active.title
+            watcher.seedCursorIfMissing(for: active.conversationID)
             if !switchedFromEmpty {
                 speechEngine.stop()
                 paused = false

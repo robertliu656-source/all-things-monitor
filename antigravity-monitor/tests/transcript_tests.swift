@@ -174,6 +174,21 @@ struct TranscriptTests {
         let partialSkip = streamSkipCountFromRecentLogs(liveText: domCombined, recentLogTexts: [step1])
         assertEqual(partialSkip > 0 && partialSkip < domCombined.count, true, "DOM with spoken step1 + new step2 must advance past step1 only")
 
+        // 15. 切换到此前未纳入游标的旧对话时，不应自动朗读该对话的最后一条历史回复，但后续新回复仍应正常朗读
+        let logOld = transcriptURL(brain: brain, conv: "conv-old")
+        appendLine(#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"很久以前的问题"}"#, to: logOld)
+        appendLine(#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"很久以前的最后一条回复"}"#, to: logOld)
+        let oldDate = Date().addingTimeInterval(-3600)
+        try! FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: logOld.path)
+        let switchWatcher = TranscriptWatcher(brainDir: brain, recentLimit: 1, includeSubagents: false)
+        assertEqual(switchWatcher.poll(activeConversationID: "conv-a"), [], "bootstrap only indexes top 1 recent file")
+        switchWatcher.seedCursorIfMissing(for: "conv-old")
+        assertEqual(switchWatcher.poll(activeConversationID: "conv-old"), [], "switching to unbootstrapped old conversation must not auto-read its last reply")
+        appendLine(#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"切过来之后的新回复"}"#, to: logOld)
+        let newAfterSwitch = switchWatcher.poll(activeConversationID: "conv-old")
+        assertEqual(newAfterSwitch.count, 1, "new reply after switching to old conversation is emitted")
+        assertEqual(newAfterSwitch.first?.text, "切过来之后的新回复", "emitted text matches new reply")
+
         print("ALL TRANSCRIPT TESTS PASSED")
     }
 }
